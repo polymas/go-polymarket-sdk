@@ -3,6 +3,7 @@ package data
 import (
 	"context"
 	"strconv"
+	"strings"
 
 	http "github.com/polymas/go-polymarket-sdk/internal/transport"
 	"github.com/polymas/go-polymarket-sdk/types"
@@ -100,6 +101,10 @@ func (c *polymarketDataClient) GetComboActivityContext(ctx context.Context, user
 	if o.Cursor != "" {
 		params["cursor"] = o.Cursor
 	}
+	// market_id is sent as repeated parameters. Measured 2026-09-07: data-api
+	// ignores this filter entirely on the combos endpoints — a valid id, a
+	// bogus one and no filter at all return identical rows — so neither
+	// encoding can be validated against the server. Left as-is deliberately.
 	return http.GetContext[types.ComboActivityResponse](ctx, c.baseURL, "/v1/activity/combos", params, http.WithMultiParams(map[string][]string{"market_id": o.MarketIDs}), http.WithService("data"))
 }
 
@@ -122,15 +127,40 @@ func (c *polymarketDataClient) GetComboPositionsContext(ctx context.Context, use
 	if o.Cursor != "" {
 		params["cursor"] = o.Cursor
 	}
+	// status accepts both encodings (measured 2026-09-07: the server splits a
+	// comma-separated value and also reads repeated parameters), so repeated
+	// parameters are correct here. See GetComboActivityContext on market_id.
 	return http.GetContext[types.ComboPositionsResponse](ctx, c.baseURL, "/v1/positions/combos", params, http.WithMultiParams(map[string][]string{"status": o.Statuses, "market_id": o.MarketIDs}), http.WithService("data"))
 }
 
 func (c *polymarketDataClient) GetHolders(conditionIDs []string, limit, minBalance int) ([]types.MarketHolders, error) {
 	return c.GetHoldersContext(context.Background(), conditionIDs, limit, minBalance)
 }
+
+// GetHoldersContext returns the largest holders of each condition's outcome
+// tokens. data-api's /holders only understands a single comma-separated
+// `market` value: repeating the parameter answers 200 while silently keeping
+// just the last condition, so ids are joined and batched here. An empty (or
+// all-blank) conditionIDs makes no request and returns no rows.
 func (c *polymarketDataClient) GetHoldersContext(ctx context.Context, conditionIDs []string, limit, minBalance int) ([]types.MarketHolders, error) {
-	params := map[string]string{"limit": strconv.Itoa(defaultInt(limit, 20, 20)), "minBalance": strconv.Itoa(clamp(minBalance, 0, 999999))}
-	return http.GetSliceContext[types.MarketHolders](ctx, c.baseURL, "/holders", params, http.WithMultiParams(map[string][]string{"market": conditionIDs}), http.WithService("data"))
+	ids := nonEmptyIDs(conditionIDs)
+	if len(ids) == 0 {
+		return []types.MarketHolders{}, nil
+	}
+	holders := make([]types.MarketHolders, 0, len(ids))
+	for _, batch := range chunkIDs(ids, maxIDsPerCSVRequest) {
+		params := map[string]string{
+			"market":     strings.Join(batch, ","),
+			"limit":      strconv.Itoa(defaultInt(limit, 20, 20)),
+			"minBalance": strconv.Itoa(clamp(minBalance, 0, 999999)),
+		}
+		page, err := http.GetSliceContext[types.MarketHolders](ctx, c.baseURL, "/holders", params, http.WithService("data"))
+		if err != nil {
+			return nil, err
+		}
+		holders = append(holders, page...)
+	}
+	return holders, nil
 }
 
 func (c *polymarketDataClient) GetTradedMarkets(user types.EthAddress) (*types.TradedMarkets, error) {
@@ -150,8 +180,49 @@ func (c *polymarketDataClient) GetRevisionsContext(ctx context.Context, question
 func (c *polymarketDataClient) GetOpenInterest(conditionIDs []string) ([]types.OpenInterest, error) {
 	return c.GetOpenInterestContext(context.Background(), conditionIDs)
 }
+
+// GetOpenInterestContext returns each condition's open interest. Measured
+// 2026-09-07, Value is the marked-to-market USD value of user-held positions —
+// the sum of shares * current outcome price over real holders — NOT cumulative
+// traded volume and NOT the collateral locked in the condition.
+//
+// Two consequences worth knowing before comparing the number to anything else:
+//
+//   - It is not comparable to GammaMarket.Volume. Volume is cumulative turnover
+//     while Value is a snapshot, so a market can carry $54M of volume against
+//     $5.6k of open interest once its price collapses.
+//   - On neg-risk markets it excludes the protocol vault that holds the minted
+//     NO side, so it is far smaller than the outstanding share count suggests:
+//     one measured market had 90,827 shares per side but a Value of $102.43,
+//     because YES was priced at $0.0005 and all but 57 NO shares sat in the
+//     vault.
+//
+// data-api's /oi only understands a single comma-separated `market` value:
+// repeating the parameter answers 200 while keeping just the last condition
+// (and returns an empty array outright for three or more), so ids are joined
+// and batched here. An empty (or all-blank) conditionIDs makes no request and
+// returns no rows, because /oi reads an empty `market` as "no filter" and
+// answers with a synthetic {"market":"GLOBAL"} platform-wide total.
+//
+// The result may be shorter than conditionIDs: /oi omits a condition entirely
+// when it carries no open interest rather than reporting a zero value, so a
+// missing row means zero, not an error. Match rows back by ConditionID instead
+// of assuming the response is positional or complete.
 func (c *polymarketDataClient) GetOpenInterestContext(ctx context.Context, conditionIDs []string) ([]types.OpenInterest, error) {
-	return http.GetSliceContext[types.OpenInterest](ctx, c.baseURL, "/oi", nil, http.WithMultiParams(map[string][]string{"market": conditionIDs}), http.WithService("data"))
+	ids := nonEmptyIDs(conditionIDs)
+	if len(ids) == 0 {
+		return []types.OpenInterest{}, nil
+	}
+	openInterest := make([]types.OpenInterest, 0, len(ids))
+	for _, batch := range chunkIDs(ids, maxIDsPerCSVRequest) {
+		params := map[string]string{"market": strings.Join(batch, ",")}
+		page, err := http.GetSliceContext[types.OpenInterest](ctx, c.baseURL, "/oi", params, http.WithService("data"))
+		if err != nil {
+			return nil, err
+		}
+		openInterest = append(openInterest, page...)
+	}
+	return openInterest, nil
 }
 
 func (c *polymarketDataClient) GetLiveVolume(eventID int) ([]types.LiveVolume, error) {
@@ -178,11 +249,23 @@ func (c *polymarketDataClient) GetClosedPositionsContext(ctx context.Context, us
 	if o.Title != "" {
 		params["title"] = o.Title
 	}
-	eventIDs := make([]string, len(o.EventIDs))
-	for i, id := range o.EventIDs {
-		eventIDs[i] = strconv.Itoa(id)
+	// /closed-positions reads `market` and `eventId` as single comma-separated
+	// values; repeating either parameter silently keeps only the last id.
+	// Unlike /oi and /holders these are optional filters, so an empty list
+	// means "no filter" and the parameter is left off entirely. They are not
+	// batched: limit/offset paginate the filtered result set, so splitting a
+	// long id list across requests would apply the same offset to each batch.
+	if conditionIDs := nonEmptyIDs(o.ConditionIDs); len(conditionIDs) > 0 {
+		params["market"] = strings.Join(conditionIDs, ",")
 	}
-	return http.GetSliceContext[types.ClosedPosition](ctx, c.baseURL, "/closed-positions", params, http.WithMultiParams(map[string][]string{"market": o.ConditionIDs, "eventId": eventIDs}), http.WithService("data"))
+	if len(o.EventIDs) > 0 {
+		eventIDs := make([]string, len(o.EventIDs))
+		for i, id := range o.EventIDs {
+			eventIDs[i] = strconv.Itoa(id)
+		}
+		params["eventId"] = strings.Join(eventIDs, ",")
+	}
+	return http.GetSliceContext[types.ClosedPosition](ctx, c.baseURL, "/closed-positions", params, http.WithService("data"))
 }
 
 func (c *polymarketDataClient) GetOtherPositions(eventID int, user types.EthAddress) ([]types.OtherPositionSize, error) {
@@ -280,4 +363,45 @@ func clamp(value, minimum, maximum int) int {
 		return maximum
 	}
 	return value
+}
+
+// maxIDsPerCSVRequest caps how many ids are packed into a single
+// comma-separated query value. data-api enforces a hard limit of 100 values on
+// both /oi and /holders: measured 2026-09-07, 100 answers 200 while 101 fails
+// loudly with HTTP 400 {"error":"too many values in market"} rather than
+// truncating. A conditionID is a fixed 66 bytes, so 100 of them make a
+// deterministic ~6.7KB URL that stays under the usual 8KB request-line limit.
+//
+// Latency does not scale with batch size — measured medians were 403ms at 25
+// ids, 417ms at 50 and 401ms at 100, with under 2ms of that spent transferring
+// the body — so the cost is per request, not per id. Batching at the server
+// maximum both minimises wall-clock time and halves the request count, which
+// matters because long id lists can otherwise trip Cloudflare rate limiting.
+const maxIDsPerCSVRequest = 100
+
+// nonEmptyIDs drops blank and whitespace-only entries. data-api treats an empty
+// `market` value as "no filter": /oi answers with a single synthetic
+// {"market":"GLOBAL"} row carrying platform-wide open interest, which a caller
+// reading result[0].Value would silently mistake for a per-market number.
+func nonEmptyIDs(ids []string) []string {
+	cleaned := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	return cleaned
+}
+
+// chunkIDs splits ids into batches of at most size entries.
+func chunkIDs(ids []string, size int) [][]string {
+	batches := make([][]string, 0, (len(ids)+size-1)/size)
+	for start := 0; start < len(ids); start += size {
+		end := start + size
+		if end > len(ids) {
+			end = len(ids)
+		}
+		batches = append(batches, ids[start:end])
+	}
+	return batches
 }

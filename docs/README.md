@@ -10,6 +10,7 @@
 | [API 与包概览](api-overview.md) | 找到正确的包、构造函数和 API 事实来源 |
 | [V2 业务接入](v2-guide.md) | pUSD、授权、auto-claim、split/merge/redeem 与 gasless 流程 |
 | [示例索引](../examples/README.md) | 按目标选择可运行示例，并识别诊断脚本与写操作 |
+| [未平仓量计算规则](open-interest.md) | `/oi` 的 value 含义、neg-risk 记账账户、与 volume 的区别、多值参数与空输入陷阱 |
 | [Signing 包说明](../signing/README.md) | 直接使用 signer、HMAC 或签名底层能力 |
 
 ## 维护者文档

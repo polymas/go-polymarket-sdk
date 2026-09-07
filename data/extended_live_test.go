@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/polymas/go-polymarket-sdk/gamma"
 	"github.com/polymas/go-polymarket-sdk/types"
 )
 
@@ -72,5 +73,53 @@ func TestDataExtendedReadOnlyLive(t *testing.T) {
 	}
 	if traders, err := c.GetTraderLeaderboardContext(ctx, TraderLeaderboardOptions{Limit: 1}); err != nil || len(traders) == 0 {
 		t.Fatalf("traders=%+v err=%v", traders, err)
+	}
+}
+
+// TestDataMultiIDLive checks against the real data-api that asking for N
+// conditions returns N rows. Under the old repeated-parameter encoding this
+// answered 200 with a single row.
+func TestDataMultiIDLive(t *testing.T) {
+	if os.Getenv("POLYMARKET_LIVE_TEST") != "1" {
+		t.Skip("set POLYMARKET_LIVE_TEST=1")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	markets, err := gamma.NewClient().GetMarketsContext(ctx, 25, gamma.WithOrder("volumeNum", false), gamma.WithClosed(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conditionIDs := make([]string, 0, len(markets))
+	for _, market := range markets {
+		if market.ConditionID != "" {
+			conditionIDs = append(conditionIDs, string(market.ConditionID))
+		}
+	}
+	if len(conditionIDs) < 5 {
+		t.Fatalf("only %d condition ids from gamma", len(conditionIDs))
+	}
+
+	c := NewClient()
+	openInterest, err := c.GetOpenInterestContext(ctx, conditionIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(openInterest) != len(conditionIDs) {
+		t.Errorf("oi rows=%d, want %d", len(openInterest), len(conditionIDs))
+	}
+	for _, row := range openInterest {
+		if row.ConditionID == "GLOBAL" {
+			t.Fatalf("oi returned the platform-wide GLOBAL row: %+v", row)
+		}
+	}
+
+	holders, err := c.GetHoldersContext(ctx, conditionIDs[:3], 2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each binary condition contributes one entry per outcome token.
+	if len(holders) < 4 {
+		t.Errorf("holders groups=%d for 3 conditions, want more than one condition's worth", len(holders))
 	}
 }
