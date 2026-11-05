@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	http "github.com/polymas/go-polymarket-sdk/internal/transport"
 	"github.com/polymas/go-polymarket-sdk/types"
@@ -230,7 +231,10 @@ func (c *polymarketDataClient) GetOpenInterest(conditionIDs []string) ([]types.O
 //     NO side, so it is far smaller than the outstanding share count suggests.
 //
 // /v2/oi accepts at most 20 comma-separated conditions per request (21 is a
-// 400), so ids are batched. An empty (or all-blank) conditionIDs makes no
+// 400), so ids are batched. Batches run concurrently (at most
+// maxConcurrentBatches in flight) so the total latency stays close to one
+// request; rows keep the batch order. The first failing batch cancels the rest
+// and its error is returned. An empty (or all-blank) conditionIDs makes no
 // request and returns no rows, because /v2/oi without `condition` answers with
 // a synthetic {"condition_id":"GLOBAL"} platform-wide total.
 //
@@ -242,13 +246,22 @@ func (c *polymarketDataClient) GetOpenInterestContext(ctx context.Context, condi
 	if len(ids) == 0 {
 		return []types.OpenInterest{}, nil
 	}
-	openInterest := make([]types.OpenInterest, 0, len(ids))
-	for _, batch := range chunkIDs(ids, maxIDsPerRequest) {
-		rows, err := getData[[]types.OpenInterest](ctx, c.baseURL, "/v2/oi", map[string]string{"condition": strings.Join(batch, ",")})
+	batches := chunkIDs(ids, maxIDsPerRequest)
+	results := make([][]types.OpenInterest, len(batches))
+	err := forEachConcurrent(ctx, len(batches), maxConcurrentBatches, func(ctx context.Context, i int) error {
+		rows, err := getData[[]types.OpenInterest](ctx, c.baseURL, "/v2/oi", map[string]string{"condition": strings.Join(batches[i], ",")})
 		if err != nil {
-			return nil, err
+			return err
 		}
-		openInterest = append(openInterest, (*rows)...)
+		results[i] = *rows
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	openInterest := make([]types.OpenInterest, 0, len(ids))
+	for _, rows := range results {
+		openInterest = append(openInterest, rows...)
 	}
 	return openInterest, nil
 }
@@ -540,6 +553,50 @@ func nonEmptyIDs(ids []string) []string {
 		}
 	}
 	return cleaned
+}
+
+// maxConcurrentBatches 限制按 20 个一批拆分后同时发出的请求数。
+// v2 /oi 的限流是 200 req/10s，8 个并发足够让 160 个 condition 在一次请求的耗时内完成。
+const maxConcurrentBatches = 8
+
+// forEachConcurrent 并发执行 fn(0..n-1)，同时最多 limit 个。
+// 第一个返回错误的调用会取消传给其余调用的 ctx，函数返回这个错误。
+func forEachConcurrent(ctx context.Context, n, limit int, fn func(ctx context.Context, i int) error) error {
+	if n == 1 {
+		return fn(ctx, 0)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
+	sem := make(chan struct{}, limit)
+	for i := 0; i < n; i++ {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			if firstErr != nil {
+				return firstErr
+			}
+			return ctx.Err()
+		}
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := fn(ctx, i); err != nil {
+				errOnce.Do(func() {
+					firstErr = err
+					cancel()
+				})
+			}
+		}(i)
+	}
+	wg.Wait()
+	return firstErr
 }
 
 // chunkIDs splits ids into batches of at most size entries.

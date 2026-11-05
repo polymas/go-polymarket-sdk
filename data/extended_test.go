@@ -6,9 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/polymas/go-polymarket-sdk/types"
 )
@@ -229,13 +233,18 @@ func TestDataEmptyIDsSkipRequest(t *testing.T) {
 // TestDataCSVBatching checks that id lists longer than the v2 limit of 20 are
 // split across requests, joined with commas, and the responses concatenated.
 func TestDataCSVBatching(t *testing.T) {
-	var batches []string
+	var (
+		mu      sync.Mutex
+		batches []string
+	)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if len(r.URL.Query()["condition"]) != 1 {
 			t.Errorf("condition must be one comma-joined value: %v", r.URL.Query())
 		}
 		cond := r.URL.Query().Get("condition")
+		mu.Lock()
 		batches = append(batches, cond)
+		mu.Unlock()
 		rows := make([]string, 0)
 		for _, id := range strings.Split(cond, ",") {
 			rows = append(rows, `{"condition_id":"`+id+`","value":1}`)
@@ -257,17 +266,23 @@ func TestDataCSVBatching(t *testing.T) {
 	if len(batches) != 3 {
 		t.Fatalf("batches=%d, want 3", len(batches))
 	}
-	for i, batch := range batches {
-		want := maxIDsPerRequest
-		if i == 2 {
-			want = 3
-		}
-		if got := len(strings.Split(batch, ",")); got != want {
-			t.Errorf("batch %d has %d ids, want %d", i, got, want)
-		}
+	// 批次并发发出，到达服务器的顺序不固定，所以按大小统计。
+	sizes := make([]int, 0, len(batches))
+	for _, batch := range batches {
+		sizes = append(sizes, len(strings.Split(batch, ",")))
+	}
+	sort.Ints(sizes)
+	if want := []int{3, maxIDsPerRequest, maxIDsPerRequest}; !reflect.DeepEqual(sizes, want) {
+		t.Errorf("batch sizes=%v, want %v", sizes, want)
 	}
 	if len(openInterest) != maxIDsPerRequest*2+3 {
 		t.Fatalf("open interest rows=%d, want %d", len(openInterest), maxIDsPerRequest*2+3)
+	}
+	// 结果顺序必须与输入顺序相同，与批次完成顺序无关。
+	for i, row := range openInterest {
+		if string(row.ConditionID) != ids[i] {
+			t.Fatalf("row %d condition=%s, want %s", i, row.ConditionID, ids[i])
+		}
 	}
 
 	// GetValue 也按 20 个一批，GetTotalValue 合计所有批次。
@@ -281,6 +296,55 @@ func TestDataCSVBatching(t *testing.T) {
 	total, err := vc.GetTotalValueContext(context.Background(), testUser, ids)
 	if err != nil || valueBatches != 3 || total != 3.75 {
 		t.Fatalf("total=%v batches=%d err=%v", total, valueBatches, err)
+	}
+}
+
+// TestOpenInterestBatchesRunConcurrently 确认各批同时发出：每个请求都要等到
+// 3 个批次全部到达才返回，顺序请求会卡住直到超时。
+func TestOpenInterestBatchesRunConcurrently(t *testing.T) {
+	var arrived sync.WaitGroup
+	arrived.Add(3)
+	release := make(chan struct{})
+	go func() { arrived.Wait(); close(release) }()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived.Done()
+		select {
+		case <-release:
+		case <-time.After(2 * time.Second):
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer server.Close()
+	c := &polymarketDataClient{baseURL: server.URL}
+	ids := make([]string, maxIDsPerRequest*2+1)
+	for i := range ids {
+		ids[i] = "0x" + strconv.Itoa(i)
+	}
+	if _, err := c.GetOpenInterestContext(context.Background(), ids); err != nil {
+		t.Fatalf("batches were not concurrent: %v", err)
+	}
+}
+
+// TestOpenInterestBatchErrorFailsWhole 确认任一批失败时整个调用返回错误。
+func TestOpenInterestBatchErrorFailsWhole(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Query().Get("condition"), "0x40") {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"bad"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer server.Close()
+	c := &polymarketDataClient{baseURL: server.URL}
+	ids := make([]string, maxIDsPerRequest*2+1)
+	for i := range ids {
+		ids[i] = "0x" + strconv.Itoa(i)
+	}
+	if rows, err := c.GetOpenInterestContext(context.Background(), ids); err == nil {
+		t.Fatalf("want error, got %d rows", len(rows))
 	}
 }
 

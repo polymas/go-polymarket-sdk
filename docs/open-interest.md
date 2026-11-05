@@ -142,7 +142,7 @@ No  侧：    57.044000 × 0.9995  =  57.015478
 | **只认逗号分隔** | `?condition=a,b` 正确。v2 对旧参数 `market` 直接返回 400 |
 | **空输入返回全局值** | 不传 `condition` 时 `/v2/oi` 返回 `{"condition_id":"GLOBAL","value":315497595}`，是全平台聚合值。调用方若读 `result[0].Value` 会把 fail-closed 判定翻成 fail-open |
 | **零 OI 不返回该行** | 返回行数可能少于请求数，缺行意味着 OI 为零而非查询失败（2026-11-05 在 v2 上复测仍然如此）。必须按 `ConditionID` 回填，不能按下标取 |
-| **单批上限 20** | v2 的服务端硬上限。21 个直接返回 `400 'condition' accepts at most 20 distinct values`，不会静默截断。`/v2/holders` 同样是 20。SDK 按 20 个一批 |
+| **单批上限 20** | v2 的服务端硬上限。21 个直接返回 `400 'condition' accepts at most 20 distinct values`，不会静默截断。`/v2/holders` 同样是 20。SDK 按 20 个一批拆分，各批并发请求（最多 8 个同时进行），结果按输入顺序拼接；任一批失败则整个调用返回错误。实测 60 个 condition：并发约 0.3–2.0 秒，顺序约 0.9–5.2 秒 |
 | **批间限流** | v2 所有端点合计限流 800 次 / 10 秒。批数多时需自行限速 |
 
 `/v2/holders` 的 `limit` 是每个 token 的行数（默认 100，上限 1000），大市场会被截断，此时不能用它反推总份额。后续页要用 cursor 翻页。
