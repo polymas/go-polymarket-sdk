@@ -201,7 +201,8 @@ func printPositions(addr string) {
 }
 
 func fetchPositions(addr string) ([]types.Position, error) {
-	url := fmt.Sprintf("%s/positions?user=%s&sizeThreshold=0.01&limit=200", dataAPI, addr)
+	// v2 cursor 分页；该诊断只需要第一页（最多 1000 条）。
+	url := fmt.Sprintf("%s/v2/positions?user=%s&limit=1000", dataAPI, addr)
 	req, _ := http.NewRequest("GET", url, nil)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -212,11 +213,11 @@ func fetchPositions(addr string) ([]types.Position, error) {
 	if resp.StatusCode/100 != 2 {
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, body)
 	}
-	var out []types.Position
-	if err := json.Unmarshal(body, &out); err != nil {
+	var page types.PositionsPage
+	if err := json.Unmarshal(body, &page); err != nil {
 		return nil, err
 	}
-	return out, nil
+	return page.Data, nil
 }
 
 func findPosition(addr, cond string) *types.Position {

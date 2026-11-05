@@ -1,5 +1,7 @@
 # 未平仓量（Open Interest）计算规则
 
+> **2026-11-05 更新：** Data API v1 已于 2026-11-02 停用。`/oi` 改为 `/v2/oi`，`/holders` 改为 `/v2/holders`，参数 `market` 改为 `condition`，单次上限从 100 降为 20。下文「调用注意事项」已按 v2 更新；OI 的计算规则（第 1–3 节）是 2026-09-07 在 v1 上实测的，v2 未重新验证。
+>
 > 结论基于 2026-09-07 对 data-api 的实测。OI 是随行情变动的快照值，文中所有具体数字都会随时间漂移，复现时以当时快照为准；规则本身不随时间变化。
 
 ## 一句话结论
@@ -137,16 +139,15 @@ No  侧：    57.044000 × 0.9995  =  57.015478
 
 | 行为 | 说明 |
 |---|---|
-| **只认逗号分隔** | `?market=a,b` 正确；`?market=a&market=b` 返回 200 但只保留最后一个，三个及以上直接返回空数组 |
-| **空输入返回全局值** | `?market=` 返回 `{"market":"GLOBAL","value":350136261}`，是全平台聚合值。调用方若读 `result[0].Value` 会把 fail-closed 判定翻成 fail-open |
-| **零 OI 不返回该行** | 返回行数可能少于请求数，缺行意味着 OI 为零而非查询失败。结果既不定长也不保证顺序，必须按 `ConditionID` 回填，不能按下标取 |
-| **单批上限 100** | 服务端硬上限。101 个直接返回 `400 {"error":"too many values in market"}`，**不会静默截断**。`/holders` 同样是 100。SDK 按 100 个一批 |
-| **延迟与批大小无关** | TTFB 中位数 25/50/100 个分别为 403/417/401ms，正文传输不足 2ms —— 成本按请求数算，不按 id 数算，所以应当打满 100 |
-| **批间限流** | 连续发 22 批（1091 个 id）会触发 Cloudflare 403。批数多时需自行限速，实测批间 400ms 可稳定通过 |
+| **只认逗号分隔** | `?condition=a,b` 正确。v2 对旧参数 `market` 直接返回 400 |
+| **空输入返回全局值** | 不传 `condition` 时 `/v2/oi` 返回 `{"condition_id":"GLOBAL","value":315497595}`，是全平台聚合值。调用方若读 `result[0].Value` 会把 fail-closed 判定翻成 fail-open |
+| **零 OI 不返回该行** | 返回行数可能少于请求数，缺行意味着 OI 为零而非查询失败（2026-11-05 在 v2 上复测仍然如此）。必须按 `ConditionID` 回填，不能按下标取 |
+| **单批上限 20** | v2 的服务端硬上限。21 个直接返回 `400 'condition' accepts at most 20 distinct values`，不会静默截断。`/v2/holders` 同样是 20。SDK 按 20 个一批 |
+| **批间限流** | v2 所有端点合计限流 800 次 / 10 秒。批数多时需自行限速 |
 
-`/holders` 的 `market` 参数同样只认逗号分隔、同样是 100 个上限，且 `limit` 是每个 token 的上限——大市场会被截断，此时不能用它反推总份额。
+`/v2/holders` 的 `limit` 是每个 token 的行数（默认 100，上限 1000），大市场会被截断，此时不能用它反推总份额。后续页要用 cursor 翻页。
 
-### 批量与延迟实测（2026-09-07）
+### 批量与延迟实测（2026-09-07，v1，仅供参考）
 
 | 批大小 | URL | 响应体 | TTFB 中位 | TTFB 范围 | 正文传输 | 摊到每个 id |
 |---|---|---|---|---|---|---|
@@ -155,7 +156,7 @@ No  侧：    57.044000 × 0.9995  =  57.015478
 | 100 | 6,741 B | 10,083 B | 401 ms | 337–528 ms | 1.1 ms | 4.0 ms |
 | 101 | 6,807 B | — | — | `HTTP 400 too many values in market` | — | — |
 
-延迟完全由往返和服务端处理决定，与批大小无关：批大小翻两番，TTFB 中位数只在 401–417ms 之间波动，正文传输始终不到 2ms。因此**每批打满 100 是唯一合理选择**，1000 个 id 用 10 个请求约 4 秒，用 25 个一批则要 40 个请求。
+延迟完全由往返和服务端处理决定，与批大小无关：批大小翻两番，TTFB 中位数只在 401–417ms 之间波动，正文传输始终不到 2ms。因此当时每批打满 100 是合理选择（v2 上限为 20），1000 个 id 用 10 个请求约 4 秒，用 25 个一批则要 40 个请求。
 
 > 绝对延迟含本机代理与跨境跳数，只有相对值有意义。响应带 `cache-control: max-age=300`，缓存键是完整 URL（id 顺序变化即视为不同请求）。
 
@@ -193,18 +194,18 @@ for _, id := range conditionIDs {
 COND=0x0922831c0a5f1630f7d8244317d77a1854e8351e6f927be56c662d672d0f7f99
 
 # OI
-curl -s "https://data-api.polymarket.com/oi?market=$COND"
+curl -s "https://data-api.polymarket.com/v2/oi?condition=$COND"
 
 # 持仓明细（记账账户在 No 侧榜首）
-curl -s "https://data-api.polymarket.com/holders?market=$COND&limit=100"
+curl -s "https://data-api.polymarket.com/v2/holders?condition=$COND&limit=100"
 
 # 当前价格
 curl -s "https://gamma-api.polymarket.com/markets?slug=elon-musk-of-tweets-september-1-september-8-2026-420-439" \
   | python3 -c "import json,sys;m=json.load(sys.stdin)[0];print(m['outcomes'],m['outcomePrices'],m['negRisk'])"
 
 # 记账账户特征
-curl -s "https://data-api.polymarket.com/value?user=0xa5ef39c3d3e10d0b270233af41cac69796b12966"
-curl -s "https://data-api.polymarket.com/traded?user=0xa5ef39c3d3e10d0b270233af41cac69796b12966"
+curl -s "https://data-api.polymarket.com/v2/value?user=0xa5ef39c3d3e10d0b270233af41cac69796b12966"
+curl -s "https://data-api.polymarket.com/v2/user-stats?user=0xa5ef39c3d3e10d0b270233af41cac69796b12966"
 ```
 
-Go 侧的多值编码与空输入行为由 `data` 包单测覆盖（`TestDataCSVQueryParams`、`TestDataEmptyIDsSkipRequest`、`TestDataCSVBatching`），真实接口的「请求 N 个返回 N 个」由 `TestDataMultiIDLive` 覆盖（需 `POLYMARKET_LIVE_TEST=1`）。
+Go 侧的多值编码与空输入行为由 `data` 包单测覆盖（`TestDataV2Endpoints`、`TestDataEmptyIDsSkipRequest`、`TestDataCSVBatching`），真实接口的「请求 N 个返回 N 个」由 `TestDataMultiIDLive` 覆盖（需 `POLYMARKET_LIVE_TEST=1`）。

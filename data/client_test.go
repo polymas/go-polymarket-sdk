@@ -15,45 +15,46 @@ func TestGetPositions(t *testing.T) {
 	// 使用测试用户地址
 	userAddr := test.GetTestUserAddress(config)
 
-	// 基本功能测试
+	// 基本功能测试：GetPositions 翻完所有 cursor 页
 	t.Run("Basic", func(t *testing.T) {
 		positions, err := client.GetPositions(userAddr)
 		if err != nil {
 			// 如果是服务器错误（502/504），可能是临时性问题，记录但不失败
 			if strings.Contains(err.Error(), "502") || strings.Contains(err.Error(), "504") ||
 				strings.Contains(err.Error(), "Bad Gateway") || strings.Contains(err.Error(), "Gateway Timeout") {
-				t.Logf("GetPositions failed with server error (may be temporary): %v", err)
-				t.Skip("Skipping test: API server error (502/504), may be temporary")
-				return
+				t.Skipf("Skipping test: API server error (502/504), may be temporary: %v", err)
 			}
 			t.Fatalf("GetPositions failed: %v", err)
 		}
 		if positions == nil {
 			t.Fatal("GetPositions returned nil")
 		}
+		for _, p := range positions {
+			if p.TokenID == "" || p.ConditionID == "" || p.Status == "" {
+				t.Fatalf("GetPositions returned incomplete v2 position: %+v", p)
+			}
+		}
 		t.Logf("GetPositions returned %d positions", len(positions))
 	})
 
-	// 带选项测试
-	t.Run("WithOptions", func(t *testing.T) {
-		positions, err := client.GetPositions(userAddr,
-			WithPositionsSizeThreshold(0.1),
-		)
+	// 单页 + cursor 翻页
+	t.Run("PageCursor", func(t *testing.T) {
+		first, err := client.GetPositionsPage(userAddr, 1, "", WithPositionsStatus(types.PositionStatusOpen))
 		if err != nil {
-			// 如果是服务器错误（502/504），可能是临时性问题，记录但不失败
-			if strings.Contains(err.Error(), "502") || strings.Contains(err.Error(), "504") ||
-				strings.Contains(err.Error(), "Bad Gateway") || strings.Contains(err.Error(), "Gateway Timeout") {
-				t.Logf("GetPositions with options failed with server error (may be temporary): %v", err)
-				t.Skip("Skipping test: API server error (502/504), may be temporary")
-				return
-			}
-			t.Fatalf("GetPositions with options failed: %v", err)
+			t.Fatalf("GetPositionsPage failed: %v", err)
 		}
-		if positions == nil {
-			t.Fatal("GetPositions returned nil")
+		if len(first.Data) > 1 {
+			t.Fatalf("Expected at most 1 position, got %d", len(first.Data))
 		}
-		if len(positions) > 10 {
-			t.Errorf("Expected at most 10 positions, got %d", len(positions))
+		if first.Pagination.NextCursor == "" {
+			t.Skip("user has at most one open position")
+		}
+		second, err := client.GetPositionsPage(userAddr, 1, first.Pagination.NextCursor, WithPositionsStatus(types.PositionStatusOpen))
+		if err != nil {
+			t.Fatalf("GetPositionsPage page 2 failed: %v", err)
+		}
+		if len(second.Data) == 1 && second.Data[0].TokenID == first.Data[0].TokenID {
+			t.Fatalf("page 2 repeated page 1 row %s", first.Data[0].TokenID)
 		}
 	})
 
@@ -66,14 +67,11 @@ func TestGetPositions(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GetPositions with conditionID failed: %v", err)
 			}
-			if positions == nil {
-				t.Fatal("GetPositions returned nil")
-			}
 			t.Logf("GetPositions with conditionID returned %d positions", len(positions))
 		})
 	}
 
-	// 边界条件测试 - 空地址
+	// 边界条件测试 - 空地址且无市场锚定
 	t.Run("EmptyAddress", func(t *testing.T) {
 		_, err := client.GetPositions(types.EthAddress(""))
 		if err == nil {
@@ -87,101 +85,69 @@ func TestGetTrades(t *testing.T) {
 
 	// 基本功能测试
 	t.Run("Basic", func(t *testing.T) {
-		trades, err := client.GetTrades(10, 0)
+		page, err := client.GetTrades(10, "")
 		if err != nil {
 			t.Fatalf("GetTrades failed: %v", err)
 		}
-		if trades == nil {
-			t.Fatal("GetTrades returned nil")
+		if len(page.Data) > 10 {
+			t.Fatalf("Expected at most 10 trades, got %d", len(page.Data))
 		}
-		if len(trades) > 0 {
-			trade := trades[0]
+		if len(page.Data) > 0 {
+			trade := page.Data[0]
 			if trade.ProxyWallet == "" || trade.ConditionID == "" || trade.TokenID == "" ||
 				trade.Timestamp == 0 || trade.TransactionHash == "" {
-				t.Fatalf("GetTrades returned incomplete current-schema trade: %+v", trade)
+				t.Fatalf("GetTrades returned incomplete v2 trade: %+v", trade)
 			}
 		}
-		t.Logf("GetTrades returned %d trades", len(trades))
+		t.Logf("GetTrades returned %d trades, has_more=%v", len(page.Data), page.Pagination.HasMore)
 	})
 
-	// 带选项测试
-	t.Run("WithOptions", func(t *testing.T) {
-		trades, err := client.GetTrades(5, 0,
-			WithTradesTakerOnly(true),
-		)
+	// cursor 翻页
+	t.Run("Cursor", func(t *testing.T) {
+		first, err := client.GetTrades(5, "", WithTradesTakerOnly(true))
 		if err != nil {
-			t.Fatalf("GetTrades with options failed: %v", err)
+			t.Fatalf("GetTrades failed: %v", err)
 		}
-		if trades == nil {
-			t.Fatal("GetTrades returned nil")
+		if first.Pagination.NextCursor == "" {
+			t.Fatal("global trade feed returned no next_cursor")
 		}
-		if len(trades) > 5 {
-			t.Errorf("Expected at most 5 trades, got %d", len(trades))
-		}
-	})
-
-	// 边界条件测试 - limit为0
-	t.Run("ZeroLimit", func(t *testing.T) {
-		trades, err := client.GetTrades(0, 0)
+		second, err := client.GetTrades(5, first.Pagination.NextCursor, WithTradesTakerOnly(true))
 		if err != nil {
-			t.Fatalf("GetTrades with zero limit failed: %v", err)
+			t.Fatalf("GetTrades page 2 failed: %v", err)
 		}
-		if trades == nil {
-			t.Fatal("GetTrades returned nil")
+		if len(second.Data) == 0 {
+			t.Fatal("GetTrades page 2 returned no rows")
 		}
 	})
 
-	// 边界条件测试 - 大offset
-	t.Run("LargeOffset", func(t *testing.T) {
-		trades, err := client.GetTrades(10, 10000)
+	// limit 超过 1000 时 SDK 截断，不应收到 400
+	t.Run("LimitClamp", func(t *testing.T) {
+		page, err := client.GetTrades(5000, "")
 		if err != nil {
-			t.Fatalf("GetTrades with large offset failed: %v", err)
+			t.Fatalf("GetTrades with limit >1000 failed: %v", err)
 		}
-		if trades == nil {
-			t.Fatal("GetTrades returned nil")
-		}
-	})
-
-	// 官方 /trades 支持超过 500、最高 10000 的 limit。
-	t.Run("LimitOver500", func(t *testing.T) {
-		trades, err := client.GetTrades(1000, 0)
-		if err != nil {
-			t.Fatalf("GetTrades with limit >500 failed: %v", err)
-		}
-		if trades == nil {
-			t.Fatal("GetTrades returned nil")
-		}
-		// API可能返回超过500的结果（实际行为），或者限制为500
-		// 只要返回了数据就认为测试通过
-		if len(trades) > 0 {
-			t.Logf("GetTrades with limit >500 returned %d trades", len(trades))
-		} else {
-			t.Logf("GetTrades with limit >500 returned 0 trades (may be expected)")
+		if len(page.Data) > dataV2MaxLimit {
+			t.Fatalf("got %d trades, want <= %d", len(page.Data), dataV2MaxLimit)
 		}
 	})
 
-	// 测试所有选项组合
-	t.Run("AllOptions", func(t *testing.T) {
+	t.Run("Filters", func(t *testing.T) {
 		config := test.LoadTestConfig()
-		// filterType应该是"CASH"或"TOKENS"，不是"amount"
-		trades, err := client.GetTrades(10, 0,
+		v := 100.0
+		page, err := client.GetTrades(10, "",
 			WithTradesTakerOnly(true),
-			WithTradesFilter("CASH", func() *float64 { v := 100.0; return &v }()),
+			WithTradesFilter("CASH", &v),
 		)
 		if err != nil {
-			t.Logf("GetTrades with all options failed: %v", err)
-		} else if trades != nil {
-			t.Logf("GetTrades with all options returned %d trades", len(trades))
+			t.Fatalf("GetTrades with CASH filter failed: %v", err)
 		}
+		t.Logf("GetTrades with CASH filter returned %d trades", len(page.Data))
 		if config.TestConditionID != "" {
-			trades, err = client.GetTrades(10, 0,
-				WithTradesConditionID(string(config.TestConditionID)),
-			)
+			page, err = client.GetTrades(10, "", WithTradesConditionID(string(config.TestConditionID)))
 			if err != nil {
-				t.Logf("GetTrades with conditionID failed: %v", err)
-			} else if trades != nil {
-				t.Logf("GetTrades with conditionID returned %d trades", len(trades))
+				t.Fatalf("GetTrades with conditionID failed: %v", err)
 			}
+			t.Logf("GetTrades with conditionID returned %d trades", len(page.Data))
 		}
 	})
 }
@@ -195,35 +161,36 @@ func TestGetActivity(t *testing.T) {
 
 	// 基本功能测试
 	t.Run("Basic", func(t *testing.T) {
-		activities, err := client.GetActivity(userAddr, 10, 0)
+		page, err := client.GetActivity(userAddr, 10, "")
 		if err != nil {
 			t.Fatalf("GetActivity failed: %v", err)
 		}
-		if activities == nil {
-			t.Fatal("GetActivity returned nil")
+		t.Logf("GetActivity returned %d activities, has_more=%v", len(page.Data), page.Pagination.HasMore)
+		if page.Pagination.NextCursor != "" {
+			next, err := client.GetActivity(userAddr, 10, page.Pagination.NextCursor)
+			if err != nil {
+				t.Fatalf("GetActivity page 2 failed: %v", err)
+			}
+			t.Logf("GetActivity page 2 returned %d activities", len(next.Data))
 		}
-		t.Logf("GetActivity returned %d activities", len(activities))
 	})
 
 	// 带选项测试
 	t.Run("WithOptions", func(t *testing.T) {
-		activities, err := client.GetActivity(userAddr, 5, 0,
+		page, err := client.GetActivity(userAddr, 5, "",
 			WithActivitySide(types.OrderSideBUY),
 		)
 		if err != nil {
 			t.Fatalf("GetActivity with options failed: %v", err)
 		}
-		if activities == nil {
-			t.Fatal("GetActivity returned nil")
-		}
-		if len(activities) > 5 {
-			t.Errorf("Expected at most 5 activities, got %d", len(activities))
+		if len(page.Data) > 5 {
+			t.Errorf("Expected at most 5 activities, got %d", len(page.Data))
 		}
 	})
 
 	// 边界条件测试 - 空地址
 	t.Run("EmptyAddress", func(t *testing.T) {
-		_, err := client.GetActivity(types.EthAddress(""), 10, 0)
+		_, err := client.GetActivity(types.EthAddress(""), 10, "")
 		if err == nil {
 			t.Error("Expected error for empty address")
 		}

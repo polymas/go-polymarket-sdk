@@ -22,10 +22,12 @@ type Client interface {
 	GetApprovalsContext(ctx context.Context, user types.EthAddress) (*types.ApprovalsResponse, error)
 	GetPositions(user types.EthAddress, options ...GetPositionsOption) ([]types.Position, error)
 	GetPositionsContext(ctx context.Context, user types.EthAddress, options ...GetPositionsOption) ([]types.Position, error)
-	GetTrades(limit int, offset int, options ...GetTradesOption) ([]types.Trade, error)
-	GetTradesContext(ctx context.Context, limit int, offset int, options ...GetTradesOption) ([]types.Trade, error)
-	GetActivity(user types.EthAddress, limit int, offset int, options ...GetActivityOption) ([]types.Activity, error)
-	GetActivityContext(ctx context.Context, user types.EthAddress, limit int, offset int, options ...GetActivityOption) ([]types.Activity, error)
+	GetPositionsPage(user types.EthAddress, limit int, cursor string, options ...GetPositionsOption) (*types.PositionsPage, error)
+	GetPositionsPageContext(ctx context.Context, user types.EthAddress, limit int, cursor string, options ...GetPositionsOption) (*types.PositionsPage, error)
+	GetTrades(limit int, cursor string, options ...GetTradesOption) (*types.TradesPage, error)
+	GetTradesContext(ctx context.Context, limit int, cursor string, options ...GetTradesOption) (*types.TradesPage, error)
+	GetActivity(user types.EthAddress, limit int, cursor string, options ...GetActivityOption) (*types.ActivityPage, error)
+	GetActivityContext(ctx context.Context, user types.EthAddress, limit int, cursor string, options ...GetActivityOption) (*types.ActivityPage, error)
 	GetValue(user types.EthAddress, conditionIDs interface{}) ([]types.ValueResponse, error)
 	GetValueContext(ctx context.Context, user types.EthAddress, conditionIDs interface{}) ([]types.ValueResponse, error)
 	GetTotalValue(user types.EthAddress, conditionIDs interface{}) (float64, error)
@@ -38,6 +40,8 @@ type Client interface {
 	GetHoldersContext(ctx context.Context, tokenIDs []string, limit, minBalance int) ([]types.MarketHolders, error)
 	GetTradedMarkets(user types.EthAddress) (*types.TradedMarkets, error)
 	GetTradedMarketsContext(ctx context.Context, user types.EthAddress) (*types.TradedMarkets, error)
+	GetUserStats(user types.EthAddress) (*types.UserStats, error)
+	GetUserStatsContext(ctx context.Context, user types.EthAddress) (*types.UserStats, error)
 	GetRevisions(questionID types.Keccak256, limit int) ([]types.RevisionPayload, error)
 	GetRevisionsContext(ctx context.Context, questionID types.Keccak256, limit int) ([]types.RevisionPayload, error)
 	GetOpenInterest(conditionIDs []string) ([]types.OpenInterest, error)
@@ -72,71 +76,114 @@ func NewClient() Client {
 	}
 }
 
-// GetPositionsOptions 包含 GetPositions 的所有可选参数
+// Data API v2 列表端点的分页约定：
+//   - 只用 cursor 分页，发送 offset 会被拒绝（400）；
+//   - 翻页时必须重复发送相同的 user 和过滤参数，cursor 只携带位置；
+//   - limit 上限 1000，超出会被拒绝；带 cursor 时以 cursor 内的页大小为准。
+const (
+	dataV2PositionsPath = "/v2/positions"
+	dataV2TradesPath    = "/v2/trades"
+	dataV2ActivityPath  = "/v2/activity"
+	dataV2MaxLimit      = 1000
+)
+
+// GetPositionsOptions 包含 GetPositions / GetPositionsPage 的所有可选参数
 type GetPositionsOptions struct {
-	Limit           int         // limit, 默认值为 500
-	Offset          int         // offset, 默认值为 0
-	ConditionID     interface{} // string, []string, or nil
-	EventID         interface{} // int, []int, or nil
-	SizeThreshold   float64
-	Redeemable      *bool
-	Mergeable       *bool
+	ConditionID     interface{} // string, []string, or nil；最多 20 个
+	EventID         interface{} // int, []int, string, []string, or nil；最多 20 个，仅 user 锚定时有效
+	Status          types.PositionStatus
+	FilterType      *string  // CASH 或 TOKENS，服务端默认 TOKENS
+	FilterAmount    *float64 // TOKENS 时 v2 有 0.1 份的最低值，设更小的值无效
 	IncludeArchived *bool
 	Title           *string
 	SortBy          string
 	SortDirection   string
+	Start           *time.Time // 按 last_event_at 过滤
+	End             *time.Time
+
+	// v2 没有"排除可赎回/可合并"的参数，WithPositionsRedeemable(false) 和
+	// WithPositionsMergeable(false) 在客户端过滤，保持 v1 的语义。
+	excludeRedeemable bool
+	excludeMergeable  bool
 }
 
 // GetPositionsOption 函数选项类型
 type GetPositionsOption func(*GetPositionsOptions)
 
-// WithPositionsConditionID 设置conditionID过滤
+// WithPositionsConditionID 设置 condition 过滤。不传 user 时作为市场锚定，只接受 1 个 conditionID。
 func WithPositionsConditionID(conditionID interface{}) GetPositionsOption {
-	return func(opts *GetPositionsOptions) {
-		opts.ConditionID = conditionID
-	}
+	return func(opts *GetPositionsOptions) { opts.ConditionID = conditionID }
 }
 
-// WithPositionsEventID 设置eventID过滤
+// WithPositionsEventID 设置 event_id 过滤
 func WithPositionsEventID(eventID interface{}) GetPositionsOption {
+	return func(opts *GetPositionsOptions) { opts.EventID = eventID }
+}
+
+// WithPositionsStatus 设置仓位状态，服务端默认 OPEN（OPEN 包含 REDEEMABLE）。
+func WithPositionsStatus(status types.PositionStatus) GetPositionsOption {
+	return func(opts *GetPositionsOptions) { opts.Status = status }
+}
+
+// WithPositionsFilter 设置 filter_type（CASH/TOKENS）和 filter_amount。filterAmount 为 nil 时使用服务端默认值。
+func WithPositionsFilter(filterType string, filterAmount *float64) GetPositionsOption {
 	return func(opts *GetPositionsOptions) {
-		opts.EventID = eventID
+		opts.FilterType = &filterType
+		opts.FilterAmount = filterAmount
 	}
 }
 
-// WithPositionsSizeThreshold 设置sizeThreshold
+// WithPositionsSizeThreshold 等价于 WithPositionsFilter("TOKENS", &sizeThreshold)。
+//
+// Deprecated: v2 删除了 sizeThreshold，改用 WithPositionsFilter。v2 的 TOKENS 最低值是 0.1 份，
+// 小于 0.1 的值不会返回更多仓位。
 func WithPositionsSizeThreshold(sizeThreshold float64) GetPositionsOption {
-	return func(opts *GetPositionsOptions) {
-		opts.SizeThreshold = sizeThreshold
-	}
+	return WithPositionsFilter("TOKENS", &sizeThreshold)
 }
 
-// WithPositionsRedeemable 设置redeemable过滤
+// WithPositionsRedeemable(true) 等价于 WithPositionsStatus(REDEEMABLE)。
+// WithPositionsRedeemable(false) 与 v1 相同，只返回不可赎回的仓位：v2 没有对应参数，SDK 在客户端
+// 去掉 Redeemable 为 true 的行（GetPositionsPage 的一页可能因此少于 limit 行）。
+//
+// Deprecated: v2 删除了 redeemable 参数，改用 WithPositionsStatus。
 func WithPositionsRedeemable(redeemable bool) GetPositionsOption {
 	return func(opts *GetPositionsOptions) {
-		opts.Redeemable = &redeemable
+		if redeemable {
+			opts.Status = types.PositionStatusRedeemable
+			opts.excludeRedeemable = false
+		} else {
+			opts.excludeRedeemable = true
+		}
 	}
 }
 
-// WithPositionsMergeable 设置mergeable过滤
+// WithPositionsMergeable(true) 等价于 WithPositionsStatus(MERGEABLE)。
+// WithPositionsMergeable(false) 与 v1 相同，只返回不可合并的仓位，在客户端过滤。
+//
+// Deprecated: v2 删除了 mergeable 参数，改用 WithPositionsStatus。
 func WithPositionsMergeable(mergeable bool) GetPositionsOption {
 	return func(opts *GetPositionsOptions) {
-		opts.Mergeable = &mergeable
+		if mergeable {
+			opts.Status = types.PositionStatusMergeable
+			opts.excludeMergeable = false
+		} else {
+			opts.excludeMergeable = true
+		}
 	}
 }
 
+// WithPositionsIncludeArchived 是否包含已归档市场的仓位，不能和 CLOSED 状态同时使用。
 func WithPositionsIncludeArchived(include bool) GetPositionsOption {
 	return func(opts *GetPositionsOptions) { opts.IncludeArchived = &include }
 }
 
-// WithPositionsTitle 设置title过滤
+// WithPositionsTitle 设置市场标题子串过滤（不区分大小写）
 func WithPositionsTitle(title string) GetPositionsOption {
-	return func(opts *GetPositionsOptions) {
-		opts.Title = &title
-	}
+	return func(opts *GetPositionsOptions) { opts.Title = &title }
 }
 
-// WithPositionsSort 设置排序
+// WithPositionsSort 设置排序。sortBy 取值：CURRENT_VALUE、PRICE、TOKENS、UNREALIZED_PNL、
+// REALIZED_PNL、TOTAL_PNL、TIMESTAMP；不设置时由服务端按 status 选默认值。
 func WithPositionsSort(sortBy string, sortDirection string) GetPositionsOption {
 	return func(opts *GetPositionsOptions) {
 		opts.SortBy = sortBy
@@ -144,93 +191,97 @@ func WithPositionsSort(sortBy string, sortDirection string) GetPositionsOption {
 	}
 }
 
-// WithPositionsLimit 设置limit
-// func WithPositionsLimit(limit int) GetPositionsOption {
-// 	return func(opts *GetPositionsOptions) {
-// 		opts.Limit = limit
-// 	}
-// }
+// WithPositionsDateRange 按 last_event_at（Unix 秒，闭区间）过滤。
+// 设置任一边界后，没有 last_event_at 的仓位会被排除。
+func WithPositionsDateRange(start, end *time.Time) GetPositionsOption {
+	return func(opts *GetPositionsOptions) {
+		opts.Start = start
+		opts.End = end
+	}
+}
 
-// WithPositionsOffset 设置offset
-// func WithPositionsOffset(offset int) GetPositionsOption {
-// 	return func(opts *GetPositionsOptions) {
-// 		opts.Offset = offset
-// 	}
-// }
-
-// GetPositions 获取用户仓位
-// user 是必要参数，其他参数通过选项函数传入
+// GetPositions 按 cursor 翻完所有页，返回用户的全部仓位。
+// user 为空时必须用 WithPositionsConditionID 指定 1 个市场（市场锚定）。
 func (c *polymarketDataClient) GetPositions(user types.EthAddress, options ...GetPositionsOption) ([]types.Position, error) {
 	return c.GetPositionsContext(context.Background(), user, options...)
 }
 
 func (c *polymarketDataClient) GetPositionsContext(ctx context.Context, user types.EthAddress, options ...GetPositionsOption) ([]types.Position, error) {
-	// 初始化默认选项
-	opts := &GetPositionsOptions{
-		Limit:         500, // 默认值
-		Offset:        0,   // 默认值
-		SizeThreshold: 0.0,
-		SortBy:        "TOKENS",
-		SortDirection: "DESC",
+	opts := applyPositionsOptions(options)
+	positions, err := collectPages(ctx, 0, func(cursor string, limit int) (*types.PositionsPage, error) {
+		return http.GetContext[types.PositionsPage](ctx, c.baseURL, dataV2PositionsPath, positionsParams(user, limit, cursor, opts), http.WithService("data"))
+	})
+	if err != nil {
+		return nil, err
 	}
+	return filterPositions(positions, opts), nil
+}
 
-	// 应用所有选项
+// GetPositionsPage 获取一页仓位。cursor 为空表示第一页；下一页用返回的 Pagination.NextCursor，
+// 并传入相同的 user 和选项。limit <= 0 时使用服务端默认值，上限 1000。
+func (c *polymarketDataClient) GetPositionsPage(user types.EthAddress, limit int, cursor string, options ...GetPositionsOption) (*types.PositionsPage, error) {
+	return c.GetPositionsPageContext(context.Background(), user, limit, cursor, options...)
+}
+
+func (c *polymarketDataClient) GetPositionsPageContext(ctx context.Context, user types.EthAddress, limit int, cursor string, options ...GetPositionsOption) (*types.PositionsPage, error) {
+	opts := applyPositionsOptions(options)
+	page, err := http.GetContext[types.PositionsPage](ctx, c.baseURL, dataV2PositionsPath, positionsParams(user, limit, cursor, opts), http.WithService("data"))
+	if err != nil {
+		return nil, err
+	}
+	page.Data = filterPositions(page.Data, opts)
+	return page, nil
+}
+
+// filterPositions 实现 v2 没有服务端参数的 v1 过滤：排除可赎回或可合并的仓位。
+func filterPositions(positions []types.Position, opts *GetPositionsOptions) []types.Position {
+	if !opts.excludeRedeemable && !opts.excludeMergeable {
+		return positions
+	}
+	kept := positions[:0]
+	for _, p := range positions {
+		if (opts.excludeRedeemable && p.Redeemable) || (opts.excludeMergeable && p.Mergeable) {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	return kept
+}
+
+func applyPositionsOptions(options []GetPositionsOption) *GetPositionsOptions {
+	opts := &GetPositionsOptions{}
 	for _, option := range options {
 		option(opts)
 	}
+	return opts
+}
 
-	// 使用选项中的 limit 和 offset（默认值已设置为 500 和 0）
-	params := map[string]string{
-		"user":          string(user),
-		"sizeThreshold": formatFloat(opts.SizeThreshold), // Format to match Python (0.0 instead of 0)
-		"limit":         strconv.Itoa(min(opts.Limit, 500)),
-		"offset":        strconv.Itoa(opts.Offset),
+// positionsParams 生成 /v2/positions 的参数。每一页都要发送同样的 user 和过滤参数。
+func positionsParams(user types.EthAddress, limit int, cursor string, opts *GetPositionsOptions) map[string]string {
+	params := pageParams(limit, cursor)
+	if user != "" {
+		params["user"] = string(user)
 	}
-
-	// Handle condition_id
-	if opts.ConditionID != nil {
-		switch v := opts.ConditionID.(type) {
-		case string:
-			params["market"] = v
-		case []string:
-			params["market"] = strings.Join(v, ",")
-		}
+	setCSV(params, "condition", opts.ConditionID)
+	setCSV(params, "event_id", opts.EventID)
+	if opts.Status != "" {
+		params["status"] = string(opts.Status)
 	}
-
-	// Handle event_id
-	if opts.EventID != nil {
-		switch v := opts.EventID.(type) {
-		case int:
-			params["eventId"] = strconv.Itoa(v)
-		case []int:
-			eventStrs := make([]string, len(v))
-			for i, id := range v {
-				eventStrs[i] = strconv.Itoa(id)
-			}
-			params["eventId"] = strings.Join(eventStrs, ",")
-		}
+	if opts.FilterType != nil {
+		params["filter_type"] = *opts.FilterType
 	}
-
-	if opts.Redeemable != nil {
-		params["redeemable"] = strconv.FormatBool(*opts.Redeemable)
-	}
-	if opts.Mergeable != nil {
-		params["mergeable"] = strconv.FormatBool(*opts.Mergeable)
+	if opts.FilterAmount != nil {
+		params["filter_amount"] = strconv.FormatFloat(*opts.FilterAmount, 'f', -1, 64)
 	}
 	if opts.IncludeArchived != nil {
-		params["includeArchived"] = strconv.FormatBool(*opts.IncludeArchived)
+		params["include_archived"] = strconv.FormatBool(*opts.IncludeArchived)
 	}
 	if opts.Title != nil {
 		params["title"] = *opts.Title
 	}
-	if opts.SortBy != "" {
-		params["sortBy"] = opts.SortBy
-	}
-	if opts.SortDirection != "" {
-		params["sortDirection"] = opts.SortDirection
-	}
-
-	return http.GetSliceContext[types.Position](ctx, c.baseURL, "/positions", params, http.WithService("data"))
+	setSort(params, opts.SortBy, opts.SortDirection)
+	setTimeRange(params, opts.Start, opts.End)
+	return params
 }
 
 // GetTradesOptions 包含 GetTrades 的所有可选参数
@@ -242,21 +293,19 @@ type GetTradesOptions struct {
 	EventID      interface{}
 	User         *string
 	Side         *types.OrderSide
-	Start        *time.Time
+	Start        *time.Time // 仅在设置 user 时生效
 	End          *time.Time
 }
 
 // GetTradesOption 函数选项类型
 type GetTradesOption func(*GetTradesOptions)
 
-// WithTradesTakerOnly 设置takerOnly
+// WithTradesTakerOnly 设置 taker_only，默认 true；false 时也返回 maker 一侧的行。
 func WithTradesTakerOnly(takerOnly bool) GetTradesOption {
-	return func(opts *GetTradesOptions) {
-		opts.TakerOnly = takerOnly
-	}
+	return func(opts *GetTradesOptions) { opts.TakerOnly = takerOnly }
 }
 
-// WithTradesFilter 设置filterType和filterAmount
+// WithTradesFilter 设置 filter_type（CASH/TOKENS）和 filter_amount
 func WithTradesFilter(filterType string, filterAmount *float64) GetTradesOption {
 	return func(opts *GetTradesOptions) {
 		opts.FilterType = &filterType
@@ -264,36 +313,28 @@ func WithTradesFilter(filterType string, filterAmount *float64) GetTradesOption 
 	}
 }
 
-// WithTradesConditionID 设置conditionID过滤
+// WithTradesConditionID 设置 condition 过滤（最多 20 个）
 func WithTradesConditionID(conditionID interface{}) GetTradesOption {
-	return func(opts *GetTradesOptions) {
-		opts.ConditionID = conditionID
-	}
+	return func(opts *GetTradesOptions) { opts.ConditionID = conditionID }
 }
 
-// WithTradesEventID 设置eventID过滤
+// WithTradesEventID 设置 event_id 过滤（最多 20 个）
 func WithTradesEventID(eventID interface{}) GetTradesOption {
-	return func(opts *GetTradesOptions) {
-		opts.EventID = eventID
-	}
+	return func(opts *GetTradesOptions) { opts.EventID = eventID }
 }
 
-// WithTradesUser 设置user过滤
+// WithTradesUser 设置 user 过滤
 func WithTradesUser(user string) GetTradesOption {
-	return func(opts *GetTradesOptions) {
-		opts.User = &user
-	}
+	return func(opts *GetTradesOptions) { opts.User = &user }
 }
 
-// WithTradesSide 设置side过滤
+// WithTradesSide 设置 side 过滤
 func WithTradesSide(side types.OrderSide) GetTradesOption {
-	return func(opts *GetTradesOptions) {
-		opts.Side = &side
-	}
+	return func(opts *GetTradesOptions) { opts.Side = &side }
 }
 
-// WithTradesDateRange 按 Unix 秒时间窗口筛选成交记录。
-// nil 表示不发送对应参数，使用 Data API 的默认时间范围。
+// WithTradesDateRange 按 Unix 秒时间窗口筛选成交记录，仅在设置 user 时生效。
+// nil 表示不发送对应参数：start 默认是三年前，end 默认是当前时间加一天。
 func WithTradesDateRange(start, end *time.Time) GetTradesOption {
 	return func(opts *GetTradesOptions) {
 		opts.Start = start
@@ -301,120 +342,78 @@ func WithTradesDateRange(start, end *time.Time) GetTradesOption {
 	}
 }
 
-// GetTrades 获取交易记录
-// limit 和 offset 是必要参数，其他参数通过选项函数传入
-func (c *polymarketDataClient) GetTrades(limit int, offset int, options ...GetTradesOption) ([]types.Trade, error) {
-	return c.GetTradesContext(context.Background(), limit, offset, options...)
+// GetTrades 获取一页交易记录。cursor 为空表示第一页；下一页用返回的 Pagination.NextCursor，
+// 并传入相同的选项。limit <= 0 时使用服务端默认值，上限 1000。
+func (c *polymarketDataClient) GetTrades(limit int, cursor string, options ...GetTradesOption) (*types.TradesPage, error) {
+	return c.GetTradesContext(context.Background(), limit, cursor, options...)
 }
 
-func (c *polymarketDataClient) GetTradesContext(ctx context.Context, limit int, offset int, options ...GetTradesOption) ([]types.Trade, error) {
-	// 初始化默认选项
+func (c *polymarketDataClient) GetTradesContext(ctx context.Context, limit int, cursor string, options ...GetTradesOption) (*types.TradesPage, error) {
 	opts := &GetTradesOptions{TakerOnly: true}
-
-	// 应用所有选项
 	for _, option := range options {
 		option(opts)
 	}
 
-	params := map[string]string{
-		"limit":     strconv.Itoa(min(limit, 10000)),
-		"offset":    strconv.Itoa(offset),
-		"takerOnly": strconv.FormatBool(opts.TakerOnly),
-	}
-
+	params := pageParams(limit, cursor)
+	params["taker_only"] = strconv.FormatBool(opts.TakerOnly)
 	if opts.FilterType != nil {
-		params["filterType"] = *opts.FilterType
+		params["filter_type"] = *opts.FilterType
 	}
 	if opts.FilterAmount != nil {
-		params["filterAmount"] = fmt.Sprintf("%f", *opts.FilterAmount)
+		params["filter_amount"] = strconv.FormatFloat(*opts.FilterAmount, 'f', -1, 64)
 	}
-
-	// Handle condition_id
-	if opts.ConditionID != nil {
-		switch v := opts.ConditionID.(type) {
-		case string:
-			params["market"] = v
-		case []string:
-			params["market"] = strings.Join(v, ",")
-		}
-	}
-
-	// Handle event_id
-	if opts.EventID != nil {
-		switch v := opts.EventID.(type) {
-		case int:
-			params["eventId"] = strconv.Itoa(v)
-		case []int:
-			eventStrs := make([]string, len(v))
-			for i, id := range v {
-				eventStrs[i] = strconv.Itoa(id)
-			}
-			params["eventId"] = strings.Join(eventStrs, ",")
-		}
-	}
-
+	setCSV(params, "condition", opts.ConditionID)
+	setCSV(params, "event_id", opts.EventID)
 	if opts.User != nil {
 		params["user"] = *opts.User
 	}
 	if opts.Side != nil {
 		params["side"] = string(*opts.Side)
 	}
-	if opts.Start != nil {
-		params["start"] = strconv.FormatInt(opts.Start.Unix(), 10)
-	}
-	if opts.End != nil {
-		params["end"] = strconv.FormatInt(opts.End.Unix(), 10)
-	}
+	setTimeRange(params, opts.Start, opts.End)
 
-	return http.GetSliceContext[types.Trade](ctx, c.baseURL, "/trades", params, http.WithService("data"))
+	return http.GetContext[types.TradesPage](ctx, c.baseURL, dataV2TradesPath, params, http.WithService("data"))
 }
 
 // GetActivityOptions 包含 GetActivity 的所有可选参数
 type GetActivityOptions struct {
-	ConditionID                interface{}
+	ConditionID                interface{} // 与 EventID 互斥
 	EventID                    interface{}
 	ActivityType               interface{} // string, []string, ActivityType, []ActivityType, or nil
 	ExcludeDepositsWithdrawals *bool
 	Start                      *time.Time
 	End                        *time.Time
 	Side                       *types.OrderSide
-	SortBy                     string
-	SortDirection              string
+	SortBy                     string // v2 只支持 TIMESTAMP
+	SortDirection              string // ASC 或 DESC（默认），翻页时必须保持一致
 }
 
 // GetActivityOption 函数选项类型
 type GetActivityOption func(*GetActivityOptions)
 
-// WithActivityConditionID 设置conditionID过滤
+// WithActivityConditionID 设置 condition 过滤（最多 20 个），与 event_id 互斥
 func WithActivityConditionID(conditionID interface{}) GetActivityOption {
-	return func(opts *GetActivityOptions) {
-		opts.ConditionID = conditionID
-	}
+	return func(opts *GetActivityOptions) { opts.ConditionID = conditionID }
 }
 
-// WithActivityEventID 设置eventID过滤
+// WithActivityEventID 设置 event_id 过滤（最多 20 个），与 condition 互斥
 func WithActivityEventID(eventID interface{}) GetActivityOption {
-	return func(opts *GetActivityOptions) {
-		opts.EventID = eventID
-	}
+	return func(opts *GetActivityOptions) { opts.EventID = eventID }
 }
 
-// WithActivityType 设置activityType过滤
+// WithActivityType 设置 type 过滤。不设置时返回除 TIP 外的所有类型。
 func WithActivityType(activityType interface{}) GetActivityOption {
-	return func(opts *GetActivityOptions) {
-		opts.ActivityType = activityType
-	}
+	return func(opts *GetActivityOptions) { opts.ActivityType = activityType }
 }
 
 // WithActivityExcludeDepositsWithdrawals 控制是否排除充值和提现活动。
 // 官方默认值为 true；查询 DEPOSIT/WITHDRAWAL 时应显式传 false。
 func WithActivityExcludeDepositsWithdrawals(exclude bool) GetActivityOption {
-	return func(opts *GetActivityOptions) {
-		opts.ExcludeDepositsWithdrawals = &exclude
-	}
+	return func(opts *GetActivityOptions) { opts.ExcludeDepositsWithdrawals = &exclude }
 }
 
-// WithActivityDateRange 设置日期范围
+// WithActivityDateRange 设置时间窗口（Unix 秒，闭区间）。
+// start 不设置时默认是三年前；需要完整历史时传 time.Unix(1, 0)。
 func WithActivityDateRange(start, end *time.Time) GetActivityOption {
 	return func(opts *GetActivityOptions) {
 		opts.Start = start
@@ -422,14 +421,12 @@ func WithActivityDateRange(start, end *time.Time) GetActivityOption {
 	}
 }
 
-// WithActivitySide 设置side过滤
+// WithActivitySide 设置 side 过滤
 func WithActivitySide(side types.OrderSide) GetActivityOption {
-	return func(opts *GetActivityOptions) {
-		opts.Side = &side
-	}
+	return func(opts *GetActivityOptions) { opts.Side = &side }
 }
 
-// WithActivitySort 设置排序
+// WithActivitySort 设置排序。v2 的 sortBy 只支持 TIMESTAMP；cursor 绑定排序方向，翻页时要保持一致。
 func WithActivitySort(sortBy string, sortDirection string) GetActivityOption {
 	return func(opts *GetActivityOptions) {
 		opts.SortBy = sortBy
@@ -437,58 +434,25 @@ func WithActivitySort(sortBy string, sortDirection string) GetActivityOption {
 	}
 }
 
-// GetActivity 获取用户活动
-// user, limit, offset 是必要参数，其他参数通过选项函数传入
-func (c *polymarketDataClient) GetActivity(user types.EthAddress, limit int, offset int, options ...GetActivityOption) ([]types.Activity, error) {
-	return c.GetActivityContext(context.Background(), user, limit, offset, options...)
+// GetActivity 获取一页用户活动。cursor 为空表示第一页；下一页用返回的 Pagination.NextCursor，
+// 并传入相同的 user 和选项。limit <= 0 时使用服务端默认值（100），上限 1000。
+func (c *polymarketDataClient) GetActivity(user types.EthAddress, limit int, cursor string, options ...GetActivityOption) (*types.ActivityPage, error) {
+	return c.GetActivityContext(context.Background(), user, limit, cursor, options...)
 }
 
-func (c *polymarketDataClient) GetActivityContext(ctx context.Context, user types.EthAddress, limit int, offset int, options ...GetActivityOption) ([]types.Activity, error) {
-	// 初始化默认选项
+func (c *polymarketDataClient) GetActivityContext(ctx context.Context, user types.EthAddress, limit int, cursor string, options ...GetActivityOption) (*types.ActivityPage, error) {
 	opts := &GetActivityOptions{}
-
-	// 应用所有选项
 	for _, option := range options {
 		option(opts)
 	}
 
-	params := map[string]string{
-		"user":   string(user),
-		"limit":  strconv.Itoa(min(limit, 500)),
-		"offset": strconv.Itoa(offset),
-	}
+	params := pageParams(limit, cursor)
+	params["user"] = string(user)
+	setCSV(params, "condition", opts.ConditionID)
+	setCSV(params, "event_id", opts.EventID)
 
-	// Handle condition_id
-	if opts.ConditionID != nil {
-		switch v := opts.ConditionID.(type) {
-		case string:
-			params["market"] = v
-		case []string:
-			params["market"] = strings.Join(v, ",")
-		}
-	}
-
-	// Handle event_id
-	if opts.EventID != nil {
-		switch v := opts.EventID.(type) {
-		case int:
-			params["eventId"] = strconv.Itoa(v)
-		case []int:
-			eventStrs := make([]string, len(v))
-			for i, id := range v {
-				eventStrs[i] = strconv.Itoa(id)
-			}
-			params["eventId"] = strings.Join(eventStrs, ",")
-		}
-	}
-
-	// Handle activityType
 	if opts.ActivityType != nil {
 		switch v := opts.ActivityType.(type) {
-		case string:
-			params["type"] = v
-		case []string:
-			params["type"] = strings.Join(v, ",")
 		case types.ActivityType:
 			params["type"] = string(v)
 		case []types.ActivityType:
@@ -497,32 +461,76 @@ func (c *polymarketDataClient) GetActivityContext(ctx context.Context, user type
 				values[i] = string(activityType)
 			}
 			params["type"] = strings.Join(values, ",")
+		default:
+			setCSV(params, "type", v)
 		}
 	}
 	if opts.ExcludeDepositsWithdrawals != nil {
-		params["excludeDepositsWithdrawals"] = strconv.FormatBool(*opts.ExcludeDepositsWithdrawals)
+		params["exclude_deposits_withdrawals"] = strconv.FormatBool(*opts.ExcludeDepositsWithdrawals)
 	}
-
-	if opts.Start != nil {
-		params["start"] = strconv.FormatInt(opts.Start.Unix(), 10)
-	}
-	if opts.End != nil {
-		params["end"] = strconv.FormatInt(opts.End.Unix(), 10)
-	}
+	setTimeRange(params, opts.Start, opts.End)
 	if opts.Side != nil {
 		params["side"] = string(*opts.Side)
 	}
-	if opts.SortBy != "" {
-		params["sortBy"] = opts.SortBy
-	}
-	if opts.SortDirection != "" {
-		params["sortDirection"] = opts.SortDirection
-	}
+	setSort(params, opts.SortBy, opts.SortDirection)
 
-	return http.GetSliceContext[types.Activity](ctx, c.baseURL, "/activity", params, http.WithService("data"))
+	return http.GetContext[types.ActivityPage](ctx, c.baseURL, dataV2ActivityPath, params, http.WithService("data"))
 }
 
-// GetValue 获取仓位价值
+// pageParams 生成 v2 分页参数。limit 截断到 1000；不发送 offset。
+func pageParams(limit int, cursor string) map[string]string {
+	params := make(map[string]string)
+	if limit > 0 {
+		params["limit"] = strconv.Itoa(min(limit, dataV2MaxLimit))
+	}
+	if cursor != "" {
+		params["cursor"] = cursor
+	}
+	return params
+}
+
+// setCSV 把 string、[]string、int、[]int 写成 v2 要求的逗号分隔参数；nil 或空值不写。
+func setCSV(params map[string]string, key string, value interface{}) {
+	var joined string
+	switch v := value.(type) {
+	case string:
+		joined = v
+	case []string:
+		joined = strings.Join(v, ",")
+	case int:
+		joined = strconv.Itoa(v)
+	case []int:
+		items := make([]string, len(v))
+		for i, id := range v {
+			items[i] = strconv.Itoa(id)
+		}
+		joined = strings.Join(items, ",")
+	}
+	if joined != "" {
+		params[key] = joined
+	}
+}
+
+func setSort(params map[string]string, sortBy, sortDirection string) {
+	if sortBy != "" {
+		params["sort_by"] = sortBy
+	}
+	if sortDirection != "" {
+		params["sort_direction"] = sortDirection
+	}
+}
+
+func setTimeRange(params map[string]string, start, end *time.Time) {
+	if start != nil {
+		params["start"] = strconv.FormatInt(start.Unix(), 10)
+	}
+	if end != nil {
+		params["end"] = strconv.FormatInt(end.Unix(), 10)
+	}
+}
+
+// GetValue 获取 /v2/value 的组合价值。conditionIDs 为 nil 时返回整个组合（1 个元素）；
+// 超过 20 个 conditionID 时分批请求，每批 1 个元素，用 GetTotalValue 求和。
 func (c *polymarketDataClient) GetValue(
 	user types.EthAddress,
 	conditionIDs interface{}, // nil, string, or []string
@@ -531,28 +539,37 @@ func (c *polymarketDataClient) GetValue(
 }
 
 func (c *polymarketDataClient) GetValueContext(ctx context.Context, user types.EthAddress, conditionIDs interface{}) ([]types.ValueResponse, error) {
-	params := map[string]string{
-		"user": string(user),
-	}
-
-	if conditionIDs != nil {
-		switch v := conditionIDs.(type) {
-		case string:
-			params["market"] = v
-		case []string:
-			params["market"] = strings.Join(v, ",")
+	var batches [][]string
+	switch v := conditionIDs.(type) {
+	case string:
+		if ids := nonEmptyIDs([]string{v}); len(ids) > 0 {
+			batches = [][]string{ids}
+		}
+	case []string:
+		if ids := nonEmptyIDs(v); len(ids) > 0 {
+			batches = chunkIDs(ids, maxIDsPerRequest)
 		}
 	}
+	if len(batches) == 0 {
+		batches = [][]string{nil} // 不过滤：整个组合的价值
+	}
 
-	responses, err := http.GetSliceContext[types.ValueResponse](ctx, c.baseURL, "/value", params, http.WithService("data"))
-	if err != nil {
-		return nil, fmt.Errorf("failed to get value: %w", err)
+	responses := make([]types.ValueResponse, 0, len(batches))
+	for _, batch := range batches {
+		params := map[string]string{"user": string(user)}
+		if len(batch) > 0 {
+			params["condition"] = strings.Join(batch, ",")
+		}
+		value, err := getData[types.ValueResponse](ctx, c.baseURL, "/v2/value", params)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get value: %w", err)
+		}
+		responses = append(responses, *value)
 	}
 	return responses, nil
 }
 
-// GetTotalValue 获取 /value 响应中所有条目的价值合计。
-// 当前官方通常返回一条聚合值；求和可完整处理未来或其他筛选下的多条响应。
+// GetTotalValue 返回 GetValue 所有条目的价值合计。
 func (c *polymarketDataClient) GetTotalValue(
 	user types.EthAddress,
 	conditionIDs interface{},
@@ -581,14 +598,4 @@ func min(a, b int) int {
 		return a
 	}
 	return b
-}
-
-// formatFloat formats a float to match Python's format (0.0 instead of 0)
-func formatFloat(f float64) string {
-	if f == float64(int64(f)) {
-		// If it's a whole number, format with .0
-		return fmt.Sprintf("%.1f", f)
-	}
-	// Otherwise use %g to remove trailing zeros
-	return fmt.Sprintf("%g", f)
 }

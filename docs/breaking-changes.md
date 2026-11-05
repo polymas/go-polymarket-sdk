@@ -174,3 +174,127 @@ positions := []relayer.RedeemPositionInfo{...}
 
 自行实现或 mock 了 `clob.OrderClient` 的代码需要补这一个方法。不调用它时 SDK
 行为与之前一致（纯 HTTP 轮询结算）。配套新增 `websocket.UserTradeEvent.ToClobTrade()`。
+
+## 2026-11-04 — Data API positions / trades / activity 迁移到 v2
+
+Data API v1 已下线，所有 v1 路径返回 `HTTP 410 Data API v1 has been retired`。
+`data` 包中这 3 个端点改为调用 v2：
+
+| SDK 方法 | 旧路径 | 新路径 |
+| --- | --- | --- |
+| `GetPositions` / `GetPositionsPage` | `/positions` | `/v2/positions` |
+| `GetTrades` | `/trades` | `/v2/trades` |
+| `GetActivity` | `/activity` | `/v2/activity` |
+
+### 分页：offset 改为 cursor
+
+v2 只支持 cursor 分页。发送 `offset` 会得到 400，`limit` 上限从 500/10000 改为 1000。
+
+```go
+// 旧
+trades, err := c.GetTrades(100, 200)
+acts, err := c.GetActivity(user, 100, 0)
+
+// 新：cursor 为空表示第一页
+page, err := c.GetTrades(100, "")
+next, err := c.GetTrades(100, page.Pagination.NextCursor) // 选项必须和第一页相同
+for page.Pagination.NextCursor != "" { ... }
+```
+
+- 翻页时要重复传入相同的 user 和过滤选项。cursor 只保存位置。
+- `Pagination.NextCursor == ""` 表示最后一页。`HasMore` 是精确值，短页不表示结束。
+- `GetPositions` 签名不变，它在内部翻完所有页并返回全部仓位。
+  只要一页时，用新方法 `GetPositionsPage(user, limit, cursor, opts...)`。
+
+### 返回类型
+
+- `GetTrades` 返回 `*types.TradesPage`（之前是 `[]types.Trade`）。
+- `GetActivity` 返回 `*types.ActivityPage`（之前是 `[]types.Activity`）。
+- 新增 `types.DataPage[T]`，结构为 `{ Data []T; Pagination DataPagination }`。
+  `PositionsPage`、`TradesPage`、`ActivityPage` 是它的别名。
+
+### 字段
+
+v2 响应改用 snake_case。`types.Position`、`types.Trade`、`types.Activity` 的 Go 字段名不变，
+只改了 JSON tag。下面的 `Position` 字段在 v2 中的语义不同：
+
+| Go 字段 | v2 字段 | 说明 |
+| --- | --- | --- |
+| `Size` | `current_size` | 当前持仓份额 |
+| `InitialValue` | `entry_cost_usdc` | 入场成本，不含手续费 |
+| `GrossInitialValue` | `total_cost_usdc` | 入场成本，含手续费 |
+| `CashPnL` | `unrealized_pnl` | `current_value - entry_cost_usdc` |
+| `TotalBought` | `total_size` | 累计买入份额，不是当前余额 |
+| `Mergeable` | `mergeable` | 现在由 API 返回真实值 |
+
+- `Position` 新增字段：`TotalPnL`、`Status`、`Archived`、`FirstEntryAt`、`LastEventAt`、`Name`、`ProfileImage`、`Verified`。
+- 删除了 `Position.Price` 和 `Position.Resolving`。API 从来不返回这两个字段。
+- 删除了 `Position.UnmarshalJSON`。它只用来兼容 v1 的 `conditionId` 和 `condition_id`。
+- v2 的 `end_date` 在无日期时返回 `1970-01-01`。`EndDate` 把它解析为 2099-12-31，与空字符串相同。
+- `ActivityType` 新增：`MIGRATION`、`DIRECTIONAL_SPLIT`、`DIRECTIONAL_MERGE`、
+  `THRESHOLD_COMPOSE`、`THRESHOLD_DECOMPOSE`、`TIP`。`TIP` 只在 `type` 中显式指定时返回。
+
+### Positions 选项
+
+- 新增 `WithPositionsStatus(types.PositionStatus)`。可选值为 `OPEN`（默认，包含 REDEEMABLE）、
+  `REDEEMABLE`、`REDEEMABLE_LOST`、`MERGEABLE`、`CLOSED`。
+  可以用 `GetPositions(user, WithPositionsStatus(types.PositionStatusClosed))` 代替 `/closed-positions`。
+- 新增 `WithPositionsFilter(filterType, *amount)` 和 `WithPositionsDateRange(start, end)`。
+- 以下选项已标记为 Deprecated，但仍可使用：
+  - `WithPositionsSizeThreshold(x)` 等于 `WithPositionsFilter("TOKENS", &x)`。
+  - `WithPositionsRedeemable(true)` 等于 `WithPositionsStatus(REDEEMABLE)`。
+  - `WithPositionsMergeable(true)` 等于 `WithPositionsStatus(MERGEABLE)`。
+  - 传入 `false` 时与 v1 相同，只返回不可赎回（或不可合并）的仓位。v2 没有对应参数，SDK 在客户端过滤，所以 `GetPositionsPage` 的一页可能少于 `limit` 行。
+- v2 的 `TOKENS` 过滤有 0.1 份的最低值，SDK 无法降低这个值。小于 0.1 份的仓位不会返回。
+  v1 中 SDK 默认使用 `sizeThreshold=0`。需要精确余额时请读链上数据（`chainws.Tracker` 已经这样做）。
+- SDK 不再默认使用 `sortBy=TOKENS`。服务端按 status 选择默认排序（OPEN 使用 `CURRENT_VALUE`）。
+- user 为空并且传入 1 个 `WithPositionsConditionID` 时，返回该市场的持有人仓位（市场锚定）。
+
+### Activity 选项
+
+- `sort_by` 只支持 `TIMESTAMP`。cursor 绑定排序方向，翻页时排序方向必须相同。
+- 不传 `start` 时，查询范围从 3 年前开始。要查完整历史，传入 `start=time.Unix(1, 0)`。
+- `condition` 和 `event_id` 不能同时使用。
+
+## 2026-11-05 — Data API 其余端点迁移到 v2
+
+`data` 包的所有方法现在都调用 `/v2`。v1 端点全部返回 410，所以 v1 版本的 SDK 中这些方法已经不能使用。
+每个端点的完整对照和行为差异见知识库《Data API v1→v2 变动清单》。
+
+### 没有 v2 替代端点的方法
+
+| 方法 | 处理 |
+| --- | --- |
+| `GetAccountingSnapshot` | 不发送请求，返回 `data.ErrEndpointRetired`。已标记 Deprecated |
+| `GetRevisions` | 不发送请求，返回 `data.ErrEndpointRetired`。已标记 Deprecated。`/v2/resolutions` 返回结算状态，不是修订历史 |
+| `GetOtherPositions` | 改为用 `/v2/positions?user=&event_id=` 的 `current_size` 求和计算 |
+| `GetTradedMarkets` | 改为读取 `/v2/user-stats` 的 `trades`。新增 `GetUserStats` |
+| `GetHealth` | 改为 `/v2/status`，`DataHealth` 不再有 `Data` 字段 |
+
+### 选项结构体的不兼容变化
+
+| 结构体 | 删除 | 新增或改变 |
+| --- | --- | --- |
+| `ComboActivityOptions` | `MarketIDs`、`Offset` | `ConditionIDs` |
+| `ComboPositionsOptions` | `Statuses`、`Sort`、`MarketIDs`、`Offset` | `Status`（单个值）、`SortBy`、`SortDirection`、`ConditionIDs` |
+| `ClosedPositionsOptions` | `Offset` | `Limit` 改为总行数，SDK 自动翻页 |
+| `MarketPositionsOptions` | `Offset` | `Limit` 改为每种状态的总行数 |
+| `BuilderLeaderboardOptions` | `Offset` | `Limit` 改为总行数，SDK 自动翻页 |
+| `TraderLeaderboardOptions` | `Offset`、`UserName` | `Limit` 改为总行数。`OrderBy` 为 `VOL` 时自动改为 `VOLUME` |
+
+### 类型的不兼容变化
+
+- `ComboActivityResponse` 和 `ComboPositionsResponse` 改为 `DataPage[T]` 的别名。行数据从 `.Activity` 和 `.Combos` 改为 `.Data`。
+- `ComboPosition` 中的金额字段从 `string` 改为 `float64`。
+  - 删除了 `ModuleID`、`TotalCostUSDC` 和 `UserAddress`，用 `ProxyWallet` 代替 `UserAddress`。
+  - 新增 `OutcomeIndex`、`OutcomeLabel`、`Redeemable` 和 `UpdatedAtMicros`。
+- `ComboActivity` 删除了 `EventKind`、`Side`、`ModuleKind`、`ModuleID`、`TxDateTime`、`LogIndex` 和 `UserAddress`。新增 `ProxyWallet`。
+- `ComboLeg.CurrentPrice` 从 `string` 改为 `float64`。
+- `BuilderLeaderboardEntry.Rank`、`BuilderVolumeEntry.Rank` 和 `TraderLeaderboardEntry.Rank` 从 `string` 改为 `int`。
+- `TraderLeaderboardEntry` 新增 `RankPnL` 和 `RankVolume`。只在按 `User` 查询时有值。
+- 新增 `types.DataEnvelope[T]` 和 `types.UserStats`。
+
+### 批量上限
+
+v2 的 `condition` 参数一次最多接受 20 个值，v1 是 100 个。
+`GetOpenInterest`、`GetHolders` 和 `GetValue` 改为每 20 个一批发送请求。因此请求数是 v1 的 5 倍。
