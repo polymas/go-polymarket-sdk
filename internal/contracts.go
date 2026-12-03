@@ -53,6 +53,16 @@ const (
 	PolygonExchangeV2        = "0xE111180000d2663C0091e4f400237545B87B996B"
 	PolygonNegRiskExchangeV2 = "0xe2222d279d744050d28e00520010520000310F59"
 
+	// Exchange V3（2026-12-03 上线）：Polymarket "V2 outcome"（position_id）市场的
+	// 撮合合约，普通盘与 NegRisk 盘共用这一个合约（不再区分 NegRisk Exchange）。
+	// EIP-712 域：name="Polymarket CTF Exchange", version="3"。
+	// 来源：py_clob_client_v2 1.2.2 config.py exchange_v3；链上 eip712Domain() 复核。
+	PolygonExchangeV3 = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
+	// V3 市场的头寸 token（ERC-1155）。V3 市场的头寸不在旧 ConditionalTokens 里，
+	// 卖单需要钱包对本合约 setApprovalForAll(PolygonExchangeV3)。
+	// 来源：Exchange V3 实现合约字节码中的常量地址，supportsInterface(ERC1155)=true。
+	PolygonPositionTokensV3 = "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF"
+
 	// V2 collateral：pUSD（1:1 USDC.e 封装，V2 CLOB 真正记账用的 token）
 	PolygonPUSD = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
 	// CollateralOnramp：USDC.e → pUSD wrap

@@ -262,6 +262,8 @@ func (c *orderClientImpl) prepareMarketOrderContext(ctx context.Context, args ty
 			TickSize:  args.TickSize,
 			DeferExec: args.DeferExec,
 			NegRisk:   negRisk,
+
+			ExchangeVersion: args.ExchangeVersion,
 		},
 		orderType:   orderType,
 		makerAmount: makerAmount,

@@ -16,6 +16,9 @@ import (
 var (
 	V2ExchangeProtocolName    = crypto.Keccak256Hash([]byte("Polymarket CTF Exchange"))
 	V2ExchangeProtocolVersion = crypto.Keccak256Hash([]byte("2"))
+	// V3ExchangeProtocolVersion 是 Exchange V3（position_id 市场）的域 version。
+	// 订单结构、类型串与 V2 完全相同，只有域的 version 与 verifyingContract 不同。
+	V3ExchangeProtocolVersion = crypto.Keccak256Hash([]byte("3"))
 
 	// V2OrderTypeString 是 V2 Order 的 EIP-712 类型字符串。注意：solady ERC-1271
 	// 嵌套签名（POLY_1271 路径）需要把这个字符串原样附在最终签名末尾，所以

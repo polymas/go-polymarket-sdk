@@ -203,6 +203,11 @@ type OrderArgs struct {
 	// （二者都带 negRisk 字段），直接传进来即可让批量下单零网络开销地签对域；
 	// 留 nil（未知）则由 SDK 现查 GET /neg-risk 兜底。
 	NegRisk *bool `json:"neg_risk,omitempty"`
+
+	// ExchangeVersion 选择签名用的 Exchange 合约。零值（ExchangeVersionAuto）按
+	// TokenID 自动识别：V3 市场（position_id）走 Exchange V3，其余走 V2。
+	// 只在自动识别不适用时才需要显式设置。
+	ExchangeVersion ExchangeVersion `json:"exchange_version,omitempty"`
 }
 
 // MarketOrderArgs 表示市价单的业务输入。市价单在 CLOB 上仍是一笔
@@ -223,6 +228,8 @@ type MarketOrderArgs struct {
 	OrderType OrderType `json:"order_type,omitempty"`
 	DeferExec bool      `json:"defer_exec,omitempty"`
 	NegRisk   *bool     `json:"neg_risk,omitempty"`
+	// ExchangeVersion 同 OrderArgs.ExchangeVersion。
+	ExchangeVersion ExchangeVersion `json:"exchange_version,omitempty"`
 }
 
 // FloatString 处理可能来自API的字符串格式的浮点值

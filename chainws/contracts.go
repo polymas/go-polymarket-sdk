@@ -42,6 +42,8 @@ func PolygonContractRegistry(includeLegacy bool) []ContractSpec {
 		{Name: "ConditionalTokens", Address: common.HexToAddress(internal.PolygonConditionalTokens), Version: ContractVersionV2, Purpose: ContractPurposePosition},
 		{Name: "ExchangeV2", Address: common.HexToAddress(internal.PolygonExchangeV2), Version: ContractVersionV2, Purpose: ContractPurposeExchange},
 		{Name: "NegRiskExchangeV2", Address: common.HexToAddress(internal.PolygonNegRiskExchangeV2), Version: ContractVersionV2, Purpose: ContractPurposeExchange},
+		{Name: "ExchangeV3", Address: common.HexToAddress(internal.PolygonExchangeV3), Version: ContractVersionV2, Purpose: ContractPurposeExchange},
+		{Name: "PositionTokensV3", Address: common.HexToAddress(internal.PolygonPositionTokensV3), Version: ContractVersionV2, Purpose: ContractPurposePosition},
 		{Name: "CollateralOnramp", Address: common.HexToAddress(internal.PolygonCollateralOnramp), Version: ContractVersionV2, Purpose: ContractPurposeAdapter},
 		{Name: "CollateralOfframp", Address: common.HexToAddress(internal.PolygonCollateralOfframp), Version: ContractVersionV2, Purpose: ContractPurposeAdapter},
 		{Name: "CtfCollateralAdapter", Address: common.HexToAddress(internal.PolygonCtfCollateralAdapter), Version: ContractVersionV2, Purpose: ContractPurposeAdapter},

@@ -325,12 +325,13 @@ func NewClientContext(ctx context.Context, web3Client web3.Client, opts ...Clien
 	base.proxyAddress = proxyAddr
 
 	internal.LogInfo(
-		"CLOB client initialized: protocol=V2 signature_type=%d signer=%s maker=%s exchange_domains=%s,%s",
+		"CLOB client initialized: protocol=V2 signature_type=%d signer=%s maker=%s exchange_domains=%s,%s,%s(v3)",
 		base.signatureType,
 		base.address,
 		base.proxyAddress,
 		internal.PolygonExchangeV2,
 		internal.PolygonNegRiskExchangeV2,
+		internal.PolygonExchangeV3,
 	)
 
 	// 创建功能模块
@@ -388,6 +389,9 @@ func (c *baseClient) negRiskFetchList(orderArgsList []types.OrderArgs) []string 
 	for i := range orderArgsList {
 		if orderArgsList[i].NegRisk != nil {
 			continue // 调用方已传入真实值，签名循环直接用
+		}
+		if types.ResolveExchangeVersion(orderArgsList[i].TokenID, orderArgsList[i].ExchangeVersion) == types.ExchangeVersionV3 {
+			continue // V3 市场不看 NegRisk
 		}
 		id, err := canonicalNegRiskTokenID(orderArgsList[i].TokenID)
 		if err != nil {

@@ -298,3 +298,22 @@ v2 响应改用 snake_case。`types.Position`、`types.Trade`、`types.Activity`
 
 v2 的 `condition` 参数一次最多接受 20 个值，v1 是 100 个。
 `GetOpenInterest`、`GetHolders` 和 `GetValue` 改为每 20 个一批发送请求。因此请求数是 v1 的 5 倍。
+
+## 2026-12-03 — Exchange V3（position_id 市场）下单签名
+
+本节不是 breaking change。调用方不改代码即可在 V3 市场正常下单。
+
+Polymarket 在 2026-12-03 上线 Exchange V3。gamma / clob 中 `version="v2"` 的市场（condition_id 以 `0x01` 或 `0x02` 开头，token id 与 condition_id 共用前缀）由新合约撮合。旧版 SDK 用 V2 域签名，服务端返回 `invalid POLY_1271 signature: signature does not match order hash`。
+
+V3 订单结构和 POST body 与 V2 相同。区别只有：
+
+- EIP-712 域 `version` 是 `"3"`，`verifyingContract` 是 `0xe3333700cA9d93003F00f0F71f8515005F6c00Aa`。
+- 普通盘与 NegRisk 盘共用这一个合约。V3 不看 NegRisk，SDK 不再为 V3 token 调用 `GET /neg-risk`。
+
+SDK 的变化：
+
+- `types.OrderArgs` / `types.MarketOrderArgs` 增加 `ExchangeVersion`。零值按 token id 自动识别（`types.IsExchangeV3TokenID`），只在识别不适用时才需要设置。
+- `signing.BuildSignedV3OrderWithSigner`、`signing.V3OrderDigest`。
+- `internal.PolygonExchangeV3`、`internal.PolygonPositionTokensV3`（V3 头寸 ERC-1155）。`chainws` 默认监控这两个合约。
+
+资金授权：V3 买单需要 `pUSD.approve(ExchangeV3)`，卖单需要 `PositionTokensV3.setApprovalForAll(ExchangeV3, true)`。`relayer.EnsureV2Ready` 还不包含这两项。

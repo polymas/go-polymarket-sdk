@@ -355,7 +355,9 @@ func (c *orderClientImpl) postOrdersBatchV2OnceWithAmountsContext(ctx context.Co
 		// 重签）。真实状态优先取调用方传入的 orderArgs.NegRisk（上游多半已从
 		// gamma/clob 市场数据拿到，零网络开销）；未传（nil）才现查 GET /neg-risk。
 		perOrderNegRisk := negRisk
-		if !isRetryCall {
+		exchangeVersion := types.ResolveExchangeVersion(orderArgs.TokenID, orderArgs.ExchangeVersion)
+		// V3 市场只有一个 Exchange V3 合约，不看 NegRisk，也不用查 GET /neg-risk。
+		if !isRetryCall && exchangeVersion != types.ExchangeVersionV3 {
 			if orderArgs.NegRisk != nil {
 				perOrderNegRisk = *orderArgs.NegRisk
 				// 顺手把权威值喂进缓存，惠及后续 GetNegRisk / 重试路径。
@@ -382,7 +384,7 @@ func (c *orderClientImpl) postOrdersBatchV2OnceWithAmountsContext(ctx context.Co
 		if err != nil {
 			return nil, newBatchNotSubmittedError("订单 %d token=%s 本地构造/签名失败: %w", i+1, orderArgs.TokenID, err)
 		}
-		expectedOrderID, err := c.v2OrderID(signed, perOrderNegRisk)
+		expectedOrderID, err := c.orderIDForRoute(signed, resolveExchangeRoute(exchangeVersion, perOrderNegRisk))
 		if err != nil {
 			return nil, newBatchNotSubmittedError("订单 %d token=%s 本地计算 order hash 失败: %w", i+1, orderArgs.TokenID, err)
 		}
@@ -644,16 +646,52 @@ func normalizeOrderStatus(status string) string {
 	return string(types.NormalizeOrderStatus(status))
 }
 
-func (c *orderClientImpl) v2OrderID(signed *signing.V2SignedOrder, negRisk bool) (types.Keccak256, error) {
-	exchangeAddrHex := internal.PolygonExchangeV2
-	if negRisk {
-		exchangeAddrHex = internal.PolygonNegRiskExchangeV2
+// exchangeRoute 是一笔订单签名所用的 Exchange 合约与 EIP-712 域版本。
+type exchangeRoute struct {
+	version types.ExchangeVersion // V2 或 V3（已解析，不是 Auto）
+	address common.Address
+}
+
+var (
+	exchangeV2Address        = common.HexToAddress(internal.PolygonExchangeV2)
+	negRiskExchangeV2Address = common.HexToAddress(internal.PolygonNegRiskExchangeV2)
+	exchangeV3Address        = common.HexToAddress(internal.PolygonExchangeV3)
+)
+
+// resolveExchangeRoute 选择签名域：
+//   - V3：一律 Exchange V3（与官方 py_clob_client_v2 1.2.2 一致，V3 忽略 NegRisk）
+//   - V2：NegRisk → V2 NegRisk Exchange，否则 V2 Exchange
+func resolveExchangeRoute(version types.ExchangeVersion, negRisk bool) exchangeRoute {
+	if version == types.ExchangeVersionV3 {
+		return exchangeRoute{version: types.ExchangeVersionV3, address: exchangeV3Address}
 	}
-	digest, err := signing.V2OrderDigest(
-		&signed.V2Order,
-		big.NewInt(int64(c.baseClient.web3Client.GetChainID())),
-		common.HexToAddress(exchangeAddrHex),
+	if negRisk {
+		return exchangeRoute{version: types.ExchangeVersionV2, address: negRiskExchangeV2Address}
+	}
+	return exchangeRoute{version: types.ExchangeVersionV2, address: exchangeV2Address}
+}
+
+func routeForOrder(orderArgs types.OrderArgs, negRisk bool) exchangeRoute {
+	return resolveExchangeRoute(types.ResolveExchangeVersion(orderArgs.TokenID, orderArgs.ExchangeVersion), negRisk)
+}
+
+// v2OrderID 按 token id 自动识别 Exchange 版本后计算 order hash。
+func (c *orderClientImpl) v2OrderID(signed *signing.V2SignedOrder, negRisk bool) (types.Keccak256, error) {
+	version := types.ResolveExchangeVersion(signed.TokenID.String(), types.ExchangeVersionAuto)
+	return c.orderIDForRoute(signed, resolveExchangeRoute(version, negRisk))
+}
+
+func (c *orderClientImpl) orderIDForRoute(signed *signing.V2SignedOrder, route exchangeRoute) (types.Keccak256, error) {
+	chainID := big.NewInt(int64(c.baseClient.web3Client.GetChainID()))
+	var (
+		digest common.Hash
+		err    error
 	)
+	if route.version == types.ExchangeVersionV3 {
+		digest, err = signing.V3OrderDigest(&signed.V2Order, chainID, route.address)
+	} else {
+		digest, err = signing.V2OrderDigest(&signed.V2Order, chainID, route.address)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -717,13 +755,14 @@ func (c *orderClientImpl) createSignedOrderV2WithAmounts(
 		side = signing.V2SideSELL
 	}
 
-	exchangeAddrHex := internal.PolygonExchangeV2
-	if negRisk {
-		exchangeAddrHex = internal.PolygonNegRiskExchangeV2
+	route := routeForOrder(orderArgs, negRisk)
+	build := signing.BuildSignedV2OrderWithSigner
+	if route.version == types.ExchangeVersionV3 {
+		build = signing.BuildSignedV3OrderWithSigner
 	}
 
 	chainID := big.NewInt(int64(c.baseClient.web3Client.GetChainID()))
-	return signing.BuildSignedV2OrderWithSigner(
+	return build(
 		c.baseClient.web3Client.GetSigner(),
 		&signing.V2OrderData{
 			Maker:         makerAddr,
@@ -736,7 +775,7 @@ func (c *orderClientImpl) createSignedOrderV2WithAmounts(
 			// TimestampMS=0 → BuildSignedV2Order 自动填当前时间
 		},
 		chainID,
-		common.HexToAddress(exchangeAddrHex),
+		route.address,
 	)
 }
 

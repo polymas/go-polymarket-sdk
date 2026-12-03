@@ -49,6 +49,7 @@ func TestSignV2OrderPoly1271AgainstPython(t *testing.T) {
 		order,
 		big.NewInt(137),
 		common.HexToAddress(exchange),
+		V2ExchangeProtocolVersion,
 		signer,
 	)
 	if err != nil {

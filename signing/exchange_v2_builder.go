@@ -94,6 +94,29 @@ func BuildSignedV2OrderWithSigner(
 	chainID *big.Int,
 	exchangeAddress common.Address,
 ) (*V2SignedOrder, error) {
+	return buildSignedOrder(signer, data, chainID, exchangeAddress, V2ExchangeProtocolVersion)
+}
+
+// BuildSignedV3OrderWithSigner 针对 Exchange V3（internal.PolygonExchangeV3）签名。
+// 订单结构与 V2 相同，只有 EIP-712 域的 version="3" 与 verifyingContract 不同。
+// V3 市场（position_id 市场）用 V2 域签名，服务端会报
+// "signature does not match order hash"。
+func BuildSignedV3OrderWithSigner(
+	signer RecoverySigner,
+	data *V2OrderData,
+	chainID *big.Int,
+	exchangeAddress common.Address,
+) (*V2SignedOrder, error) {
+	return buildSignedOrder(signer, data, chainID, exchangeAddress, V3ExchangeProtocolVersion)
+}
+
+func buildSignedOrder(
+	signer RecoverySigner,
+	data *V2OrderData,
+	chainID *big.Int,
+	exchangeAddress common.Address,
+	domainVersion common.Hash,
+) (*V2SignedOrder, error) {
 	if signer == nil {
 		return nil, fmt.Errorf("order signer is nil")
 	}
@@ -103,14 +126,14 @@ func BuildSignedV2OrderWithSigner(
 	}
 
 	if order.SignatureType == types.Poly1271SignatureType {
-		signature, err := signV2OrderPoly1271(order, chainID, exchangeAddress, signer)
+		signature, err := signV2OrderPoly1271(order, chainID, exchangeAddress, domainVersion, signer)
 		if err != nil {
 			return nil, err
 		}
 		return &V2SignedOrder{V2Order: *order, Signature: signature}, nil
 	}
 
-	digest, err := V2OrderDigest(order, chainID, exchangeAddress)
+	digest, err := orderDigest(order, chainID, exchangeAddress, domainVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -134,10 +157,11 @@ func signV2OrderPoly1271(
 	o *V2Order,
 	chainID *big.Int,
 	exchangeAddress common.Address,
+	domainVersion common.Hash,
 	signer RecoverySigner,
 ) ([]byte, error) {
-	// 1) 外层 app domain separator = CTF Exchange V2 domain
-	appDomain, err := buildV2DomainSeparator(chainID, exchangeAddress)
+	// 1) 外层 app domain separator = CTF Exchange 域（V2 或 V3）
+	appDomain, err := buildExchangeDomainSeparator(chainID, exchangeAddress, domainVersion)
 	if err != nil {
 		return nil, fmt.Errorf("build app domain: %w", err)
 	}
@@ -236,7 +260,16 @@ func validateRecoverySignature(signature []byte) error {
 // V2OrderDigest returns the EIP-712 digest that gets signed (0x1901 || domain || structHash).
 // Exposed for tests / off-line verification tooling.
 func V2OrderDigest(o *V2Order, chainID *big.Int, verifyingContract common.Address) (common.Hash, error) {
-	domain, err := buildV2DomainSeparator(chainID, verifyingContract)
+	return orderDigest(o, chainID, verifyingContract, V2ExchangeProtocolVersion)
+}
+
+// V3OrderDigest 返回 Exchange V3 域下的 EIP-712 digest，即服务端计算的 order hash。
+func V3OrderDigest(o *V2Order, chainID *big.Int, verifyingContract common.Address) (common.Hash, error) {
+	return orderDigest(o, chainID, verifyingContract, V3ExchangeProtocolVersion)
+}
+
+func orderDigest(o *V2Order, chainID *big.Int, verifyingContract common.Address, domainVersion common.Hash) (common.Hash, error) {
+	domain, err := buildExchangeDomainSeparator(chainID, verifyingContract, domainVersion)
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -308,6 +341,10 @@ func buildV2Order(d *V2OrderData) (*V2Order, error) {
 }
 
 func buildV2DomainSeparator(chainID *big.Int, verifyingContract common.Address) (common.Hash, error) {
+	return buildExchangeDomainSeparator(chainID, verifyingContract, V2ExchangeProtocolVersion)
+}
+
+func buildExchangeDomainSeparator(chainID *big.Int, verifyingContract common.Address, domainVersion common.Hash) (common.Hash, error) {
 	typeHash := crypto.Keccak256Hash(
 		[]byte("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
 	)
@@ -321,7 +358,7 @@ func buildV2DomainSeparator(chainID *big.Int, verifyingContract common.Address) 
 	values := []interface{}{
 		typeHash,
 		V2ExchangeProtocolName,
-		V2ExchangeProtocolVersion,
+		domainVersion,
 		chainID,
 		verifyingContract,
 	}
