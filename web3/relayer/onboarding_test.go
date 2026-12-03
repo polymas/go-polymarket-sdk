@@ -168,6 +168,10 @@ func readyV2State(usdce int64) *v2State {
 	for _, operator := range ctfOperatorsV2() {
 		state.ctfAppr[operator] = true
 	}
+	state.v3PosAppr = make(map[common.Address]bool)
+	for _, operator := range positionOperatorsV3() {
+		state.v3PosAppr[operator] = true
+	}
 	return state
 }
 

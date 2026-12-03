@@ -16,10 +16,12 @@ import (
 // 全程幂等：
 //  1. Safe 上有 USDC.e → 自动 wrap 成 pUSD（顺手补 USDC.e→CollateralOnramp 的 approve 如果没到位）
 //     Safe 上没 USDC.e → 跳过 wrap
-//  2. pUSD 对 V2 trading 必备 spender（V2 Exchange / V2 NegRisk Exchange）
+//  2. pUSD 对 trading 必备 spender（V2 Exchange / V2 NegRisk Exchange / Exchange V3）
 //     每个未授权的 → 补 approve(MAX)
 //  3. CTF 对 V2 trading 必备 operator（V2 Exchange / V2 NegRisk Exchange）
 //     每个未 isApprovedForAll → setApprovalForAll(true)
+//  4. V3 头寸合约（PositionTokensV3）对 Exchange V3
+//     未 isApprovedForAll → setApprovalForAll(true)。V3 市场的卖单需要这一项。
 //
 // 注意：CtfCollateralAdapter / NegRiskCtfCollateralAdapter 这两个 adapter 不在 Polymarket
 // relayer 的 builder 白名单里，approve / setApprovalForAll 它们的 calldata 会被 relayer 直接
@@ -127,6 +129,7 @@ type v2State struct {
 	onrampAllow *big.Int                    // USDC.e → CollateralOnramp allowance
 	pusdAllow   map[common.Address]*big.Int // pUSD → spender allowance
 	ctfAppr     map[common.Address]bool     // CTF.isApprovedForAll(safe, operator)
+	v3PosAppr   map[common.Address]bool     // PositionTokensV3.isApprovedForAll(safe, operator)
 }
 
 // pusdSpendersV2 / ctfOperatorsV2 是 **可由 gasless relayer 兜底** 的 V2 trading
@@ -139,6 +142,7 @@ func pusdSpendersV2() []common.Address {
 	return []common.Address{
 		common.HexToAddress(internal.PolygonExchangeV2),
 		common.HexToAddress(internal.PolygonNegRiskExchangeV2),
+		common.HexToAddress(internal.PolygonExchangeV3),
 	}
 }
 
@@ -149,8 +153,14 @@ func ctfOperatorsV2() []common.Address {
 	}
 }
 
+// positionOperatorsV3 是 V3 头寸合约（PolygonPositionTokensV3）上必须
+// setApprovalForAll 的 operator。V3 市场的头寸不在旧 CTF 里。
+func positionOperatorsV3() []common.Address {
+	return []common.Address{common.HexToAddress(internal.PolygonExchangeV3)}
+}
+
 // readV2State 并发读所有需要的链上状态，单次失败即整体失败。
-// 总共 8 笔 eth_call（1 USDC.e balance + 1 onramp allowance + 3 pUSD allowance + 3 CTF approval），
+// 总共 8 笔 eth_call（1 USDC.e balance + 1 onramp allowance + 3 pUSD allowance + 2 CTF approval + 1 V3 头寸 approval），
 // 公网 RPC 串行约 2-5s，并发收敛到 ~300ms 一跳。
 func (c *GaslessClient) readV2State(ctx context.Context, safe common.Address) (*v2State, error) {
 	usdc := common.HexToAddress(internal.PolygonCollateral)
@@ -158,9 +168,12 @@ func (c *GaslessClient) readV2State(ctx context.Context, safe common.Address) (*
 	ctf := common.HexToAddress(internal.PolygonConditionalTokens)
 	onramp := common.HexToAddress(internal.PolygonCollateralOnramp)
 
+	positions := common.HexToAddress(internal.PolygonPositionTokensV3)
+
 	state := &v2State{
-		pusdAllow: make(map[common.Address]*big.Int, 2),
+		pusdAllow: make(map[common.Address]*big.Int, 3),
 		ctfAppr:   make(map[common.Address]bool, 2),
+		v3PosAppr: make(map[common.Address]bool, 1),
 	}
 	var (
 		wg       sync.WaitGroup
@@ -216,29 +229,24 @@ func (c *GaslessClient) readV2State(ctx context.Context, safe common.Address) (*
 		}()
 	}
 
+	readApproval := func(token common.Address, tokenName string, op common.Address, dst map[common.Address]bool) {
+		defer wg.Done()
+		b, err := c.isApprovedForAll(ctx, token, safe, op)
+		if err != nil {
+			setErr(fmt.Errorf("%s.isApprovedForAll(%s): %w", tokenName, op.Hex(), err))
+			return
+		}
+		mu.Lock()
+		dst[op] = b
+		mu.Unlock()
+	}
 	for _, op := range ctfOperatorsV2() {
 		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			calldata, err := isApprovedForAllAB.Pack("isApprovedForAll", safe, op)
-			if err != nil {
-				setErr(fmt.Errorf("pack isApprovedForAll: %w", err))
-				return
-			}
-			out, err := c.CallContractWithRetry(ctx, ethereum.CallMsg{To: &ctf, Data: calldata}, nil)
-			if err != nil {
-				setErr(fmt.Errorf("CTF.isApprovedForAll(%s): %w", op.Hex(), err))
-				return
-			}
-			var b bool
-			if err := isApprovedForAllAB.UnpackIntoInterface(&b, "isApprovedForAll", out); err != nil {
-				setErr(fmt.Errorf("unpack isApprovedForAll(%s): %w", op.Hex(), err))
-				return
-			}
-			mu.Lock()
-			state.ctfAppr[op] = b
-			mu.Unlock()
-		}()
+		go readApproval(ctf, "CTF", op, state.ctfAppr)
+	}
+	for _, op := range positionOperatorsV3() {
+		wg.Add(1)
+		go readApproval(positions, "PositionTokensV3", op, state.v3PosAppr)
 	}
 
 	wg.Wait()
@@ -267,6 +275,23 @@ func (c *GaslessClient) GetPUSDBalanceContext(ctx context.Context) (float64, err
 		return 0, err
 	}
 	return baseUnitsToFloat(units), nil
+}
+
+// isApprovedForAll 读 ERC-1155 token.isApprovedForAll(owner, operator)。
+func (c *GaslessClient) isApprovedForAll(ctx context.Context, token, owner, operator common.Address) (bool, error) {
+	calldata, err := isApprovedForAllAB.Pack("isApprovedForAll", owner, operator)
+	if err != nil {
+		return false, fmt.Errorf("pack isApprovedForAll: %w", err)
+	}
+	out, err := c.CallContractWithRetry(ctx, ethereum.CallMsg{To: &token, Data: calldata}, nil)
+	if err != nil {
+		return false, err
+	}
+	var b bool
+	if err := isApprovedForAllAB.UnpackIntoInterface(&b, "isApprovedForAll", out); err != nil {
+		return false, fmt.Errorf("unpack isApprovedForAll: %w", err)
+	}
+	return b, nil
 }
 
 // callERC20Uint 调 ERC20 view 函数（balanceOf / allowance 等返回 uint256）。
@@ -309,11 +334,17 @@ func (s *v2State) missing() []string {
 			out = append(out, fmt.Sprintf("CTF.setApprovalForAll(%s) 缺", op.Hex()))
 		}
 	}
+	for _, op := range positionOperatorsV3() {
+		if !s.v3PosAppr[op] {
+			out = append(out, fmt.Sprintf("PositionTokensV3.setApprovalForAll(%s) 缺", op.Hex()))
+		}
+	}
 	return out
 }
 
 // buildEnsureBatch 根据 state 生成需要发的 proxy tx 列表（缺啥补啥，按依赖顺序）。
-// 顺序：先 USDC.e→Onramp approve（如缺），再 wrap，再 pUSD approves，再 CTF approvals。
+// 顺序：先 USDC.e→Onramp approve（如缺），再 wrap，再 pUSD approves，再 CTF approvals，
+// 最后 V3 头寸合约 approval。
 func (c *GaslessClient) buildEnsureBatch(safe common.Address, state *v2State) ([]map[string]any, error) {
 	usdc := common.HexToAddress(internal.PolygonCollateral)
 	pusd := common.HexToAddress(internal.PolygonPUSD)
@@ -361,6 +392,18 @@ func (c *GaslessClient) buildEnsureBatch(safe common.Address, state *v2State) ([
 				return nil, fmt.Errorf("pack setApprovalForAll %s: %w", op.Hex(), err)
 			}
 			txns = append(txns, callTxn(ctf, data))
+		}
+	}
+
+	// 4) V3 头寸合约 setApprovalForAll(Exchange V3) 缺则补
+	positions := common.HexToAddress(internal.PolygonPositionTokensV3)
+	for _, op := range positionOperatorsV3() {
+		if !state.v3PosAppr[op] {
+			data, err := packSetApprovalForAll(op)
+			if err != nil {
+				return nil, fmt.Errorf("pack setApprovalForAll PositionTokensV3→%s: %w", op.Hex(), err)
+			}
+			txns = append(txns, callTxn(positions, data))
 		}
 	}
 

@@ -71,10 +71,12 @@ func packSetApprovalForAll(operator common.Address) ([]byte, error) {
 // SetV2Allowances 让 Safe/Proxy 钱包对 V2 Exchange 一次性完成授权。
 //   - pUSD.approve(V2_Exchange, MAX)
 //   - pUSD.approve(V2_NegRiskExchange, MAX)
+//   - pUSD.approve(Exchange_V3, MAX)
 //   - CTF.setApprovalForAll(V2_Exchange, true)
 //   - CTF.setApprovalForAll(V2_NegRiskExchange, true)
+//   - PositionTokensV3.setApprovalForAll(Exchange_V3, true)
 //
-// 四笔通过 Relayer 打包在一次 gasless 交易里。退役的 NegRiskAdapter 不再授权。
+// 六笔通过 Relayer 打包在一次 gasless 交易里。退役的 NegRiskAdapter 不再授权。
 func (c *GaslessClient) SetV2Allowances() (*types.TransactionReceipt, error) {
 	return c.SetV2AllowancesContext(context.Background())
 }
@@ -94,10 +96,10 @@ func buildV2AllowanceTransactions() ([]map[string]any, error) {
 	ctf := common.HexToAddress(internal.PolygonConditionalTokens)
 	exV2 := common.HexToAddress(internal.PolygonExchangeV2)
 	exNRV2 := common.HexToAddress(internal.PolygonNegRiskExchangeV2)
-	pusdApproves := []common.Address{exV2, exNRV2}
+	pusdApproves := pusdSpendersV2()
 	ctfApprovals := []common.Address{exV2, exNRV2}
 
-	proxyTxns := make([]map[string]any, 0, len(pusdApproves)+len(ctfApprovals))
+	proxyTxns := make([]map[string]any, 0, len(pusdApproves)+len(ctfApprovals)+1)
 	for _, spender := range pusdApproves {
 		data, err := packApproveMax(spender)
 		if err != nil {
@@ -111,6 +113,14 @@ func buildV2AllowanceTransactions() ([]map[string]any, error) {
 			return nil, fmt.Errorf("pack setApprovalForAll CTF→%s: %w", op.Hex(), err)
 		}
 		proxyTxns = append(proxyTxns, callTxn(ctf, data))
+	}
+	positions := common.HexToAddress(internal.PolygonPositionTokensV3)
+	for _, op := range positionOperatorsV3() {
+		data, err := packSetApprovalForAll(op)
+		if err != nil {
+			return nil, fmt.Errorf("pack setApprovalForAll PositionTokensV3→%s: %w", op.Hex(), err)
+		}
+		proxyTxns = append(proxyTxns, callTxn(positions, data))
 	}
 	return proxyTxns, nil
 }

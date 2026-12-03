@@ -17,19 +17,19 @@ func TestBuildV2AllowanceTransactionsUsesPUSD(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildV2AllowanceTransactions: %v", err)
 	}
-	if len(txns) != 4 {
-		t.Fatalf("transactions = %d, want 4", len(txns))
+	if len(txns) != 6 {
+		t.Fatalf("transactions = %d, want 6", len(txns))
 	}
 
 	pusd := common.HexToAddress(internal.PolygonPUSD)
 	usdc := common.HexToAddress(internal.PolygonCollateral)
 	ctf := common.HexToAddress(internal.PolygonConditionalTokens)
-	spenders := []common.Address{
-		common.HexToAddress(internal.PolygonExchangeV2),
-		common.HexToAddress(internal.PolygonNegRiskExchangeV2),
-	}
+	positions := common.HexToAddress(internal.PolygonPositionTokensV3)
+	exV2 := common.HexToAddress(internal.PolygonExchangeV2)
+	exNRV2 := common.HexToAddress(internal.PolygonNegRiskExchangeV2)
+	exV3 := common.HexToAddress(internal.PolygonExchangeV3)
 
-	for i, spender := range spenders {
+	for i, spender := range []common.Address{exV2, exNRV2, exV3} {
 		target, data := approvalTestCall(t, txns[i])
 		if target == usdc {
 			t.Fatalf("transaction %d targets legacy USDC.e collateral", i)
@@ -52,25 +52,39 @@ func TestBuildV2AllowanceTransactionsUsesPUSD(t *testing.T) {
 		}
 	}
 
-	for i, operator := range spenders {
-		target, data := approvalTestCall(t, txns[i+2])
-		if target != ctf {
-			t.Fatalf("transaction %d target = %s, want CTF %s", i+2, target.Hex(), ctf.Hex())
+	approvals := []struct {
+		token    common.Address
+		operator common.Address
+	}{
+		{ctf, exV2},
+		{ctf, exNRV2},
+		{positions, exV3},
+	}
+	for k, want := range approvals {
+		i := k + 3
+		target, data := approvalTestCall(t, txns[i])
+		if target != want.token {
+			t.Fatalf("transaction %d target = %s, want %s", i, target.Hex(), want.token.Hex())
 		}
-		method := setApprovalForAllAB.Methods["setApprovalForAll"]
-		if len(data) < 4 || string(data[:4]) != string(method.ID) {
-			t.Fatalf("transaction %d is not CTF.setApprovalForAll", i+2)
-		}
-		args, err := method.Inputs.Unpack(data[4:])
-		if err != nil {
-			t.Fatalf("unpack setApprovalForAll %d: %v", i, err)
-		}
-		if got := args[0].(common.Address); got != operator {
-			t.Fatalf("setApprovalForAll %d operator = %s, want %s", i, got.Hex(), operator.Hex())
-		}
-		if approved := args[1].(bool); !approved {
-			t.Fatalf("setApprovalForAll %d approved = false", i)
-		}
+		assertSetApprovalForAll(t, i, data, want.operator)
+	}
+}
+
+func assertSetApprovalForAll(t *testing.T, i int, data []byte, operator common.Address) {
+	t.Helper()
+	method := setApprovalForAllAB.Methods["setApprovalForAll"]
+	if len(data) < 4 || string(data[:4]) != string(method.ID) {
+		t.Fatalf("transaction %d is not setApprovalForAll", i)
+	}
+	args, err := method.Inputs.Unpack(data[4:])
+	if err != nil {
+		t.Fatalf("unpack setApprovalForAll %d: %v", i, err)
+	}
+	if got := args[0].(common.Address); got != operator {
+		t.Fatalf("setApprovalForAll %d operator = %s, want %s", i, got.Hex(), operator.Hex())
+	}
+	if approved := args[1].(bool); !approved {
+		t.Fatalf("setApprovalForAll %d approved = false", i)
 	}
 }
 

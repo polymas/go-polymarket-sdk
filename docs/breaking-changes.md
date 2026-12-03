@@ -316,4 +316,4 @@ SDK 的变化：
 - `signing.BuildSignedV3OrderWithSigner`、`signing.V3OrderDigest`。
 - `internal.PolygonExchangeV3`、`internal.PolygonPositionTokensV3`（V3 头寸 ERC-1155）。`chainws` 默认监控这两个合约。
 
-资金授权：V3 买单需要 `pUSD.approve(ExchangeV3)`，卖单需要 `PositionTokensV3.setApprovalForAll(ExchangeV3, true)`。`relayer.EnsureV2Ready` 还不包含这两项。
+资金授权：V3 买单需要 `pUSD.approve(ExchangeV3)`，卖单需要 `PositionTokensV3.setApprovalForAll(ExchangeV3, true)`。`relayer.IsV2Ready` / `EnsureV2Ready` / `SetV2Allowances` 从 v1.46.1 起包含这两项。
