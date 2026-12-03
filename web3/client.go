@@ -608,7 +608,20 @@ func (c *BaseClient) getERC20Balance(address types.EthAddress, token common.Addr
 	return resultFloat, nil
 }
 
-// GetTokenBalance 获取地址的代币余额
+// positionTokenContract 返回 tokenID 所在的 ERC-1155 头寸合约。
+// Exchange V3 市场的头寸在 PolygonPositionTokensV3 里，旧 ConditionalTokens 对它的
+// balanceOf 恒为 0；其余 token 仍在 ConditionalTokens 里。两个合约的 token id 与
+// 精度（6 位）相同。
+func positionTokenContract(tokenID string) common.Address {
+	if types.IsExchangeV3TokenID(tokenID) {
+		return common.HexToAddress(internal.PolygonPositionTokensV3)
+	}
+	return common.HexToAddress(internal.PolygonConditionalTokens)
+}
+
+// GetTokenBalance 获取地址的头寸 token 余额。
+// 按 tokenID 自动选择合约：Exchange V3 token 查 PolygonPositionTokensV3，
+// 其余查 ConditionalTokens。
 func (c *BaseClient) GetTokenBalance(tokenID string, address types.EthAddress) (float64, error) {
 	// Parse token ID as big.Int
 	tokenIDBig, ok := new(big.Int).SetString(tokenID, 10)
@@ -616,8 +629,7 @@ func (c *BaseClient) GetTokenBalance(tokenID string, address types.EthAddress) (
 		return 0, fmt.Errorf("invalid token ID: %s", tokenID)
 	}
 
-	// Get ConditionalTokens contract address
-	conditionalTokensAddr := common.HexToAddress(internal.PolygonConditionalTokens)
+	positionTokensAddr := positionTokenContract(tokenID)
 
 	// Create ABI for balanceOf(address account, uint256 id)
 	balanceOfABI := `[{"constant":true,"inputs":[{"name":"account","type":"address"},{"name":"id","type":"uint256"}],"name":"balanceOf","outputs":[{"name":"","type":"uint256"}],"type":"function"}]`
@@ -635,7 +647,7 @@ func (c *BaseClient) GetTokenBalance(tokenID string, address types.EthAddress) (
 
 	// Call the contract
 	callMsg := ethereum.CallMsg{
-		To:   &conditionalTokensAddr,
+		To:   &positionTokensAddr,
 		Data: packed,
 	}
 

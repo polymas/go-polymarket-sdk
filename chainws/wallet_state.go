@@ -180,14 +180,14 @@ func (t *Tracker) applyLog(log *ethtypes.Log) {
 		}
 	case EventTransferSingle:
 		info := ParseTransferSingle(log)
-		if info == nil || log.Address != common.HexToAddress(internal.PolygonConditionalTokens) {
+		if info == nil || !isPositionTokenContract(log.Address) {
 			return
 		}
 		delta := direction(info.From, info.To) * rawToAmount(info.Value)
 		changed = t.applyTokenDelta(info.TokenID.String(), delta)
 	case EventTransferBatch:
 		info := ParseTransferBatch(log)
-		if info == nil || log.Address != common.HexToAddress(internal.PolygonConditionalTokens) {
+		if info == nil || !isPositionTokenContract(log.Address) {
 			return
 		}
 		factor := direction(info.From, info.To)
@@ -203,6 +203,13 @@ func (t *Tracker) applyLog(log *ethtypes.Log) {
 	if log.Removed {
 		t.needsReconcile = true
 	}
+}
+
+// isPositionTokenContract 判断 log 是否来自头寸合约：旧 ConditionalTokens，
+// 或 Exchange V3 市场的 PolygonPositionTokensV3。
+func isPositionTokenContract(addr common.Address) bool {
+	return addr == common.HexToAddress(internal.PolygonConditionalTokens) ||
+		addr == common.HexToAddress(internal.PolygonPositionTokensV3)
 }
 
 func (t *Tracker) applyTokenDelta(tokenID string, delta float64) bool {

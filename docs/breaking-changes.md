@@ -317,3 +317,10 @@ SDK 的变化：
 - `internal.PolygonExchangeV3`、`internal.PolygonPositionTokensV3`（V3 头寸 ERC-1155）。`chainws` 默认监控这两个合约。
 
 资金授权：V3 买单需要 `pUSD.approve(ExchangeV3)`，卖单需要 `PositionTokensV3.setApprovalForAll(ExchangeV3, true)`。`relayer.IsV2Ready` / `EnsureV2Ready` / `SetV2Allowances` 从 v1.46.1 起包含这两项。
+
+头寸余额：V3 市场的头寸在 `PositionTokensV3` 里，旧 ConditionalTokens 对 V3 token 的 `balanceOf` 恒为 0。从 v1.46.2 起：
+
+- `web3.GetTokenBalance` 按 token id 自动选择合约，V3 token 查 `PositionTokensV3`，其余查 ConditionalTokens。两个合约的 token id 和精度（6 位）相同，调用方不用改代码。
+- `chainws.Tracker` 同时计入 `PositionTokensV3` 的 `TransferSingle` / `TransferBatch`。v1.46.1 及以前，V3 头寸的转入转出不会记进持仓。
+
+gasless 赎回（`RedeemPositions`）仍只支持旧 ConditionalTokens。V3 仓位不要放进赎回批次，否则整批 revert。

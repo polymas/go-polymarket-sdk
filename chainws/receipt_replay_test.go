@@ -175,3 +175,25 @@ func closeEnough(t *testing.T, got, want float64) {
 		t.Fatalf("got %.9f, want %.9f", got, want)
 	}
 }
+
+// Exchange V3 市场的头寸在 PolygonPositionTokensV3 里，它的 TransferSingle /
+// TransferBatch 也要计入持仓；其他合约发出的同名事件仍然忽略。
+func TestTrackerAppliesPositionTokensV3Transfers(t *testing.T) {
+	const v3Token = "0148cd60087aaf51e2df314353fdbbc1c4000000000000000000000000000000"
+	tracker := replayTracker(10)
+
+	single := singleReplayLog(internal.PolygonExchangeV3, "0x0000000000000000000000000000000000000000", replayWallet, v3Token, "4c4b40")
+	single.Address = common.HexToAddress(internal.PolygonPositionTokensV3)
+	tracker.applyLog(single)
+	closeEnough(t, tracker.GetPositions()[decimalTokenID(v3Token)], 5)
+
+	batch := batchReplayLog(internal.PolygonExchangeV3, replayWallet, internal.PolygonExchangeV3, batchData(v3Token, splitToken1, "1e8480", "00"))
+	batch.Address = common.HexToAddress(internal.PolygonPositionTokensV3)
+	tracker.applyLog(batch)
+	closeEnough(t, tracker.GetPositions()[decimalTokenID(v3Token)], 3)
+
+	foreign := singleReplayLog(internal.PolygonExchangeV3, "0x0000000000000000000000000000000000000000", replayWallet, v3Token, "4c4b40")
+	foreign.Address = common.HexToAddress(internal.PolygonExchangeV3)
+	tracker.applyLog(foreign)
+	closeEnough(t, tracker.GetPositions()[decimalTokenID(v3Token)], 3)
+}
