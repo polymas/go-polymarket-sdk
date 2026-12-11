@@ -318,6 +318,13 @@ SDK 的变化：
 
 资金授权：V3 买单需要 `pUSD.approve(ExchangeV3)`，卖单需要 `PositionTokensV3.setApprovalForAll(ExchangeV3, true)`。`relayer.IsV2Ready` / `EnsureV2Ready` / `SetV2Allowances` 从 v1.46.1 起包含这两项。
 
+V3 赢家仓位的赎回，从 v1.47.0 起有两条路径：
+
+- 直接赎回：`relayer.RedeemPositions` 按 condition id 识别 V3 仓位（`types.IsExchangeV3ConditionID`），对 V3 仓位调用 V3 Router 的 `redeem`，缺 `PositionTokensV3.setApprovalForAll(RouterV3, true)` 时在同一批里先补授权。V3 仓位和旧市场仓位可以放在同一批。调用方不用改代码。V3 仓位链上余额都是 0 且没有旧市场仓位时返回 `relayer.ErrNothingToRedeem`。
+- auto-claim：Polymarket 的 auto-claim 服务要求 `PositionTokensV3.setApprovalForAll(PolymarketAutoClaimer, true)`。`IsV2Ready` / `EnsureV2Ready` / `SetV2Allowances` 包含这一项（`SetV2Allowances` 变成七笔）；`SetAutoClaim` / `EnableAutoClaim` / `DisableAutoClaim` 同时处理 ConditionalTokens 和 PositionTokensV3；`IsAutoClaimEnabled` 要两个合约都已授权才返回 true，分开看用 `GetAutoClaimStatus`。注意：调用 `DisableAutoClaim` 后再调用 `EnsureV2Ready`，V3 的授权会被重新补上。
+
+v1.46.2 及以前自检通过的钱包没有 V3 的 auto-claim 授权，V3 赢家仓位会一直是 REDEEMABLE 而不回款。实盘观察（2026-12-11）：补授权后 12 小时，auto-claim 没有处理授权之前就已结算的仓位；这些存量仓位要用 `RedeemPositions` 直接赎回。
+
 头寸余额：V3 市场的头寸在 `PositionTokensV3` 里，旧 ConditionalTokens 对 V3 token 的 `balanceOf` 恒为 0。从 v1.46.2 起：
 
 - `web3.GetTokenBalance` 按 token id 自动选择合约，V3 token 查 `PositionTokensV3`，其余查 ConditionalTokens。两个合约的 token id 和精度（6 位）相同，调用方不用改代码。

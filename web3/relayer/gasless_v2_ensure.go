@@ -22,6 +22,10 @@ import (
 //     每个未 isApprovedForAll → setApprovalForAll(true)
 //  4. V3 头寸合约（PositionTokensV3）对 Exchange V3
 //     未 isApprovedForAll → setApprovalForAll(true)。V3 市场的卖单需要这一项。
+//  5. V3 头寸合约（PositionTokensV3）对 PolymarketAutoClaimer
+//     未 isApprovedForAll → setApprovalForAll(true)。V3 市场的赢家仓位靠 Polymarket 的
+//     auto-claim 服务赎回，SDK 没有 V3 赎回路径；缺这一项时已赢仓位一直停在钱包里。
+//     注意：旧 CTF 上的 auto-claim 仍由 SetAutoClaim 单独开关，这里只管 V3 头寸合约。
 //
 // 注意：CtfCollateralAdapter / NegRiskCtfCollateralAdapter 这两个 adapter 不在 Polymarket
 // relayer 的 builder 白名单里，approve / setApprovalForAll 它们的 calldata 会被 relayer 直接
@@ -155,12 +159,18 @@ func ctfOperatorsV2() []common.Address {
 
 // positionOperatorsV3 是 V3 头寸合约（PolygonPositionTokensV3）上必须
 // setApprovalForAll 的 operator。V3 市场的头寸不在旧 CTF 里。
+//   - Exchange V3：卖单撮合时转走头寸。
+//   - PolymarketAutoClaimer：市场结算后 auto-claim 服务代钱包赎回赢家仓位。
+//     2026-12 实测：没有这一项授权的钱包，V3 赢家仓位一直是 REDEEMABLE 而不回款。
 func positionOperatorsV3() []common.Address {
-	return []common.Address{common.HexToAddress(internal.PolygonExchangeV3)}
+	return []common.Address{
+		common.HexToAddress(internal.PolygonExchangeV3),
+		common.HexToAddress(internal.PolymarketAutoClaimer),
+	}
 }
 
 // readV2State 并发读所有需要的链上状态，单次失败即整体失败。
-// 总共 8 笔 eth_call（1 USDC.e balance + 1 onramp allowance + 3 pUSD allowance + 2 CTF approval + 1 V3 头寸 approval），
+// 总共 9 笔 eth_call（1 USDC.e balance + 1 onramp allowance + 3 pUSD allowance + 2 CTF approval + 2 V3 头寸 approval），
 // 公网 RPC 串行约 2-5s，并发收敛到 ~300ms 一跳。
 func (c *GaslessClient) readV2State(ctx context.Context, safe common.Address) (*v2State, error) {
 	usdc := common.HexToAddress(internal.PolygonCollateral)
@@ -173,7 +183,7 @@ func (c *GaslessClient) readV2State(ctx context.Context, safe common.Address) (*
 	state := &v2State{
 		pusdAllow: make(map[common.Address]*big.Int, 3),
 		ctfAppr:   make(map[common.Address]bool, 2),
-		v3PosAppr: make(map[common.Address]bool, 1),
+		v3PosAppr: make(map[common.Address]bool, 2),
 	}
 	var (
 		wg       sync.WaitGroup
@@ -395,7 +405,7 @@ func (c *GaslessClient) buildEnsureBatch(safe common.Address, state *v2State) ([
 		}
 	}
 
-	// 4) V3 头寸合约 setApprovalForAll(Exchange V3) 缺则补
+	// 4) V3 头寸合约 setApprovalForAll（Exchange V3 / PolymarketAutoClaimer）缺哪个补哪个
 	positions := common.HexToAddress(internal.PolygonPositionTokensV3)
 	for _, op := range positionOperatorsV3() {
 		if !state.v3PosAppr[op] {

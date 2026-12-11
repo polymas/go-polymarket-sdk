@@ -100,6 +100,9 @@ type RedeemPositionInfo struct {
 }
 
 // RedeemPositions 在一个 gasless batch 里对多个 position 做 redeem。
+//
+// Exchange V3 市场（ConditionID 是结构化 id，见 types.IsExchangeV3ConditionID）自动走
+// V3 Router，见 gasless_redeem_v3.go。旧市场和 V3 市场可以放在同一个 batch 里。
 // 结算后才能拿到 collateral；未结算时对 conditionId 调用会 revert。
 //
 // 2026-05-29 修正历史：之前以为 gasless relayer 硬封 NegRisk redeem（提交秒拒
@@ -140,13 +143,38 @@ func (c *GaslessClient) RedeemPositionsContext(ctx context.Context, positions []
 		if pos.OutcomeIndex < 0 {
 			return nil, fmt.Errorf("position %d: OutcomeIndex must be >= 0, got %d", i, pos.OutcomeIndex)
 		}
-		if !pos.NegRisk && pos.OutcomeIndex > 1 {
+		if isV3Position(pos) {
+			if pos.OutcomeIndex > 1 {
+				return nil, fmt.Errorf("position %d: Exchange V3 市场 OutcomeIndex 只能 0 或 1，got %d", i, pos.OutcomeIndex)
+			}
+		} else if !pos.NegRisk && pos.OutcomeIndex > 1 {
 			return nil, fmt.Errorf("position %d: Regular 二元市场 OutcomeIndex 只能 0 或 1，got %d", i, pos.OutcomeIndex)
 		}
 		if pos.Size <= 0 {
 			return nil, fmt.Errorf("position %d: redeem requires positive Size", i)
 		}
 	}
+
+	// Exchange V3 市场的头寸在 PositionTokensV3 里，走 V3 Router，不走 adapter。
+	var legacy, v3 []RedeemPositionInfo
+	for _, pos := range positions {
+		if isV3Position(pos) {
+			v3 = append(v3, pos)
+		} else {
+			legacy = append(legacy, pos)
+		}
+	}
+	v3Txns, err := c.buildRedeemV3Txns(ctx, v3)
+	if err != nil {
+		return nil, err
+	}
+	if len(legacy) == 0 {
+		if len(v3Txns) == 0 {
+			return nil, ErrNothingToRedeem
+		}
+		return c.executeGaslessBatchContext(ctx, v3Txns, "Redeem Positions V3", "redeem-v3")
+	}
+	positions = legacy
 
 	// adapter 要 burn Safe 持有的 CTF position token，需 CTF.setApprovalForAll(adapter,true)。
 	// 把用到的 adapter 去重，各前置一笔（幂等：已 true 时链上 no-op），让 redeem 自洽。
@@ -179,6 +207,7 @@ func (c *GaslessClient) RedeemPositionsContext(ctx context.Context, positions []
 		proxyTxns = append(proxyTxns, callTxn(to, data))
 	}
 
+	proxyTxns = append(proxyTxns, v3Txns...)
 	return c.executeGaslessBatchContext(ctx, proxyTxns, "Redeem Positions V2", "redeem-v2")
 }
 

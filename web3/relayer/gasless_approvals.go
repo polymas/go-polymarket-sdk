@@ -75,8 +75,9 @@ func packSetApprovalForAll(operator common.Address) ([]byte, error) {
 //   - CTF.setApprovalForAll(V2_Exchange, true)
 //   - CTF.setApprovalForAll(V2_NegRiskExchange, true)
 //   - PositionTokensV3.setApprovalForAll(Exchange_V3, true)
+//   - PositionTokensV3.setApprovalForAll(PolymarketAutoClaimer, true)（V3 赢家仓位靠 auto-claim 赎回）
 //
-// 六笔通过 Relayer 打包在一次 gasless 交易里。退役的 NegRiskAdapter 不再授权。
+// 七笔通过 Relayer 打包在一次 gasless 交易里。退役的 NegRiskAdapter 不再授权。
 func (c *GaslessClient) SetV2Allowances() (*types.TransactionReceipt, error) {
 	return c.SetV2AllowancesContext(context.Background())
 }

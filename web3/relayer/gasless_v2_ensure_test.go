@@ -19,14 +19,15 @@ func TestV2WritableTargetsExcludeLegacyNegRiskAdapter(t *testing.T) {
 	}
 }
 
-// 只缺 V3 两项授权时，missing 必须列出它们，buildEnsureBatch 必须且只补这两笔。
+// 只缺 Exchange V3 两项授权时，missing 必须列出它们，buildEnsureBatch 必须且只补这两笔。
 func TestEnsureBatchAddsMissingV3Approvals(t *testing.T) {
 	exV3 := common.HexToAddress(internal.PolygonExchangeV3)
+	claimer := common.HexToAddress(internal.PolymarketAutoClaimer)
 	state := &v2State{
 		usdcBal:   big.NewInt(0),
 		pusdAllow: map[common.Address]*big.Int{},
 		ctfAppr:   map[common.Address]bool{},
-		v3PosAppr: map[common.Address]bool{},
+		v3PosAppr: map[common.Address]bool{claimer: true},
 	}
 	for _, sp := range pusdSpendersV2() {
 		if sp != exV3 {
@@ -65,5 +66,49 @@ func TestEnsureBatchAddsMissingV3Approvals(t *testing.T) {
 	state.v3PosAppr[exV3] = true
 	if m := state.missing(); len(m) != 0 {
 		t.Fatalf("missing after approvals = %v", m)
+	}
+}
+
+// 其余授权都在、只缺 V3 头寸合约对 PolymarketAutoClaimer 的授权时（v1.46.2 及以前
+// 自检通过的存量钱包就是这个状态），missing 必须列出它，buildEnsureBatch 必须且只补这一笔。
+// 缺这一项时 V3 赢家仓位不会被 auto-claim 赎回。
+func TestEnsureBatchAddsMissingV3AutoClaimerApproval(t *testing.T) {
+	exV3 := common.HexToAddress(internal.PolygonExchangeV3)
+	claimer := common.HexToAddress(internal.PolymarketAutoClaimer)
+	state := &v2State{
+		usdcBal:   big.NewInt(0),
+		pusdAllow: map[common.Address]*big.Int{},
+		ctfAppr:   map[common.Address]bool{},
+		v3PosAppr: map[common.Address]bool{exV3: true},
+	}
+	for _, sp := range pusdSpendersV2() {
+		state.pusdAllow[sp] = maxUint256
+	}
+	for _, op := range ctfOperatorsV2() {
+		state.ctfAppr[op] = true
+	}
+
+	missing := state.missing()
+	if len(missing) != 1 || !strings.Contains(missing[0], "PositionTokensV3.setApprovalForAll("+claimer.Hex()) {
+		t.Fatalf("missing = %v", missing)
+	}
+
+	c := &GaslessClient{}
+	txns, err := c.buildEnsureBatch(common.Address{}, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(txns) != 1 {
+		t.Fatalf("txns = %d, want 1", len(txns))
+	}
+	target, data := approvalTestCall(t, txns[0])
+	if target != common.HexToAddress(internal.PolygonPositionTokensV3) {
+		t.Fatalf("txn 0 target = %s, want PositionTokensV3", target.Hex())
+	}
+	assertSetApprovalForAll(t, 0, data, claimer)
+
+	state.v3PosAppr[claimer] = true
+	if m := state.missing(); len(m) != 0 {
+		t.Fatalf("missing after approval = %v", m)
 	}
 }

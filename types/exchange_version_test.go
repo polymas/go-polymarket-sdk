@@ -42,3 +42,20 @@ func TestResolveExchangeVersion(t *testing.T) {
 		t.Fatalf("explicit override = %d", got)
 	}
 }
+
+func TestIsExchangeV3ConditionID(t *testing.T) {
+	cases := map[string]bool{
+		"0x0100b865610efc73e65ed32f3a1b13ba4a000000000000000000000000000000": true,  // 二元盘
+		"0x0213ce540220db330d72c59298ba947c85000b00000000000000000000000800": true,  // NegRisk，conditionIndex=8
+		"0x0100b865610efc73e65ed32f3a1b13ba4a000000000000000000000000000001": false, // 这是 position id
+		"0xfe5cb66537c624405ea4fe26b6f5440353e74ceb5bb76c4a4814434e035f89f1": false, // 旧市场
+		"0x0000000000000000000000000000000000000000000000000000000000000000": false,
+		"0x01": false,
+		"":     false,
+	}
+	for id, want := range cases {
+		if got := IsExchangeV3ConditionID(id); got != want {
+			t.Errorf("IsExchangeV3ConditionID(%q) = %v, want %v", id, got, want)
+		}
+	}
+}

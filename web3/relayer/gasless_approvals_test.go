@@ -17,8 +17,8 @@ func TestBuildV2AllowanceTransactionsUsesPUSD(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildV2AllowanceTransactions: %v", err)
 	}
-	if len(txns) != 6 {
-		t.Fatalf("transactions = %d, want 6", len(txns))
+	if len(txns) != 7 {
+		t.Fatalf("transactions = %d, want 7", len(txns))
 	}
 
 	pusd := common.HexToAddress(internal.PolygonPUSD)
@@ -59,6 +59,7 @@ func TestBuildV2AllowanceTransactionsUsesPUSD(t *testing.T) {
 		{ctf, exV2},
 		{ctf, exNRV2},
 		{positions, exV3},
+		{positions, common.HexToAddress(internal.PolymarketAutoClaimer)},
 	}
 	for k, want := range approvals {
 		i := k + 3

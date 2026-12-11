@@ -62,6 +62,12 @@ const (
 	// 卖单需要钱包对本合约 setApprovalForAll(PolygonExchangeV3)。
 	// 来源：Exchange V3 实现合约字节码中的常量地址，supportsInterface(ERC1155)=true。
 	PolygonPositionTokensV3 = "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF"
+	// V3 Router：V3 头寸的 split / merge / redeem 入口（代理，实现合约 Router 源码已在
+	// Sourcify 验证）。redeem(bytes31 conditionId, uint256 outcomeIndex, uint256 amount)
+	// 会从调用者转走头寸再赔付 pUSD，所以钱包要先对它做
+	// PositionTokensV3.setApprovalForAll(PolygonRouterV3, true)。
+	// 来源：2026-12-10 链上赎回交易反推（如 0xd10ed52a…4f0582），并核对源码。
+	PolygonRouterV3 = "0x12121212006e4CD160D18e3f00711DA5c3372600"
 
 	// V2 collateral：pUSD（1:1 USDC.e 封装，V2 CLOB 真正记账用的 token）
 	PolygonPUSD = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
@@ -82,6 +88,8 @@ const (
 
 	// PolymarketAutoClaimer：Polymarket V2 后端自动 redeem 服务的合约地址。
 	// 用户通过 CTF.setApprovalForAll(PolymarketAutoClaimer, true/false) 开/关自动 claim。
+	// Exchange V3 市场的头寸在 PolygonPositionTokensV3 里，要在那个合约上对同一个
+	// PolymarketAutoClaimer 再授权一次，否则 V3 仓位不会被自动 claim。
 	// 开启后 Polymarket 服务在市场结算后自动把赢家仓位换成 pUSD 返给用户 Safe。
 	// 来源：官方 V2 SDK production config，并以 Polygon 主网 redeem receipt 复核。
 	PolymarketAutoClaimer = "0xa1200000d0002264C9a1698e001292D00E1b00af"
