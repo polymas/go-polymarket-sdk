@@ -376,7 +376,27 @@ type GammaMarket struct {
 	GroupItemThreshold string `json:"groupItemThreshold,omitempty"`
 	QuestionID         string `json:"questionID,omitempty"`
 
-	// UMA 相关
+	// 协议版本和结算（Polymarket Protocol V2，SDK 里叫 Exchange V3）
+	//
+	// Version 是 "v1"（CTF）或 "v2"（Protocol V2）。2026-12-01 之后新建的加密、
+	// 金融、大宗、天气、体育市场都是 "v2"。用 IsProtocolV2 判断。
+	Version string `json:"version,omitempty"`
+	// PositionIDs 是 Protocol V2 市场的结果 ID，顺序和 Outcomes 一致。v1 市场
+	// 没有这个字段。实测 v2 市场的 clobTokenIds 和它相同，所以 TokenIDs 对两种
+	// 市场都可用；AssetIDs 按官方规则（按 version 选字段）返回。
+	PositionIDs []string `json:"positionIds,omitempty"`
+	// ResolutionStatus 是 Protocol V2 市场的结算状态：inactive、active、
+	// resolved。v2 市场不填 UmaResolutionStatus / UmaResolutionStatuses；UMA
+	// 提案和争议的进度要读 Data API /v2/resolutions 或链上。
+	ResolutionStatus string `json:"resolutionStatus,omitempty"`
+	// ResolutionMechanism 例如 "oracle"；FeeType 例如 "crypto_fees_v2"。
+	ResolutionMechanism string `json:"resolutionMechanism,omitempty"`
+	FeeType             string `json:"feeType,omitempty"`
+	// FeeSchedule 是真实的手续费参数。makerBaseFee / takerBaseFee 只是"是否
+	// 收费"的旧标志（1000 或 0），不是费率。
+	FeeSchedule *GammaFeeSchedule `json:"feeSchedule,omitempty"`
+
+	// UMA 相关（只有 v1 市场填写）
 	UmaEndDate            string   `json:"umaEndDate,omitempty"`
 	UmaResolutionStatus   string   `json:"umaResolutionStatus,omitempty"`
 	UmaResolutionStatuses []string `json:"umaResolutionStatuses,omitempty"`
@@ -465,6 +485,37 @@ type GammaMarket struct {
 	// 图片优化（嵌套对象）
 	ImageOptimized *ImageOptimization `json:"imageOptimized,omitempty"`
 	IconOptimized  *ImageOptimization `json:"iconOptimized,omitempty"`
+}
+
+// GammaFeeSchedule 是市场的手续费参数。手续费在撮合时按这个参数计算。
+type GammaFeeSchedule struct {
+	Rate       float64 `json:"rate"`       // 费率系数，例如 0.01
+	Exponent   float64 `json:"exponent"`   // 价格权重的指数
+	TakerOnly  bool    `json:"takerOnly"`  // true 表示只有 taker 付费
+	RebateRate float64 `json:"rebateRate"` // 返佣比例
+}
+
+// IsProtocolV2 表示市场在 Polymarket Protocol V2 上（SDK 里叫 Exchange V3）。
+func (m *GammaMarket) IsProtocolV2() bool {
+	return strings.EqualFold(m.Version, "v2")
+}
+
+// AssetIDs 返回下单、查订单簿、订阅行情要用的结果 ID，顺序和 Outcomes 一致。
+// Protocol V2 市场用 positionIds，其他市场用 clobTokenIds。
+func (m *GammaMarket) AssetIDs() []string {
+	if m.IsProtocolV2() && len(m.PositionIDs) > 0 {
+		return m.PositionIDs
+	}
+	return m.TokenIDs
+}
+
+// IsResolved 表示市场已经结算。Protocol V2 市场看 ResolutionStatus，其他市场
+// 看 UmaResolutionStatus。
+func (m *GammaMarket) IsResolved() bool {
+	if m.IsProtocolV2() {
+		return strings.EqualFold(m.ResolutionStatus, "resolved")
+	}
+	return strings.EqualFold(m.UmaResolutionStatus, "resolved")
 }
 
 // UnmarshalJSON 实现GammaMarket的自定义JSON反序列化

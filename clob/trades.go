@@ -20,6 +20,11 @@ const (
 	tradeQueryConcurrency       = 4
 )
 
+// orderFailedGrace 是成交进入 FAILED 之后，SDK 继续等待 CONFIRMED 的时间。
+// NEX 引擎下 FAILED 不是最终状态，结算重试成功后会再出现 CONFIRMED。官方没有
+// 公布重试要多久，10 秒是保守的估计值（var 便于测试和调用方调整）。
+var orderFailedGrace = 10 * time.Second
+
 // GetOrder 按官方订单哈希查询单个订单。该端点与只返回活跃订单列表的
 // GET /data/orders 语义不同，可用于下单结果不明确时对账。
 func (c *orderClientImpl) GetOrder(orderID types.Keccak256) (*types.OpenOrder, error) {
@@ -167,7 +172,9 @@ func (c *orderClientImpl) WaitForOrderFillSettlement(
 	report := settlementForTradeIDs(response.TradeIDs, trades, timing)
 	report.Timing.SettlementWaitDuration = time.Since(start)
 	if errors.Is(err, context.DeadlineExceeded) {
-		report.State = types.OrderSettlementTimeout
+		if report.State != types.OrderSettlementFailed {
+			report.State = types.OrderSettlementTimeout
+		}
 		report.Timing.SettlementTimedOut = true
 	}
 	return report, err
@@ -186,12 +193,31 @@ func (c *orderClientImpl) AwaitOrderResult(
 	return &responses[0], err
 }
 
-// AwaitOrderResults 补全 Instant 批量结果：unknown 先按本地确定性 order hash
-// 对账，matched 再等待关联 trade 的交易哈希。整个批次共享同一个 ctx 和最长
-// 30 秒的 SDK 上限，不会按订单串行累计超时。
+// AwaitOrderResults 补全 Instant 批量结果：unknown 按本地确定性 order hash
+// 对账。接单结果明确后是否继续等链上结果，由 WithSettlementWait 决定；默认
+// 不等（NEX 引擎下撮合不等待上链，交易哈希到 CONFIRMED 才有）。整个批次共享
+// 同一个 ctx 和最长 30 秒的 SDK 上限，不会按订单串行累计超时。
 func (c *orderClientImpl) AwaitOrderResults(
 	ctx context.Context,
 	responses []types.OrderPostResponse,
+) ([]types.OrderPostResponse, error) {
+	return c.awaitOrderResults(ctx, responses, c.baseClient.settlementWait)
+}
+
+// AwaitOrderSettlements 先做 AwaitOrderResults 的对账，再等到每笔成交有链上
+// 结果：CONFIRMED、有交易哈希，或者 FAILED 持续超过 orderFailedGrace。
+// 响应里没有 tradeIDs 的已撮合订单，SDK 会按订单查询成交来补全。
+func (c *orderClientImpl) AwaitOrderSettlements(
+	ctx context.Context,
+	responses []types.OrderPostResponse,
+) ([]types.OrderPostResponse, error) {
+	return c.awaitOrderResults(ctx, responses, types.SettlementWaitConfirmed)
+}
+
+func (c *orderClientImpl) awaitOrderResults(
+	ctx context.Context,
+	responses []types.OrderPostResponse,
+	level types.SettlementWait,
 ) ([]types.OrderPostResponse, error) {
 	result := append([]types.OrderPostResponse(nil), responses...)
 	if len(result) == 0 {
@@ -249,10 +275,116 @@ func (c *orderClientImpl) AwaitOrderResults(
 		}
 	}
 
+	if level != types.SettlementWaitConfirmed {
+		markMatchedSettlement(result)
+		return result, awaitErr
+	}
 	if waitCtx.Err() == nil {
+		c.fillMissingTradeIDs(waitCtx, result)
 		awaitErr = errors.Join(awaitErr, c.resolveOrderTransactionsContext(waitCtx, result))
 	}
 	return result, awaitErr
+}
+
+// settleResponses 是下单路径内部使用的结算步骤，按客户端的默认级别执行。
+func (c *orderClientImpl) settleResponses(ctx context.Context, responses []types.OrderPostResponse) error {
+	if c.baseClient.settlementWait != types.SettlementWaitConfirmed {
+		markMatchedSettlement(responses)
+		return nil
+	}
+	return c.resolveOrderTransactionsContext(ctx, responses)
+}
+
+// markMatchedSettlement 给已撮合并且有成交的响应标上 matched 阶段，表示 SDK
+// 没有等待链上结果。已经有阶段的响应不改。
+func markMatchedSettlement(responses []types.OrderPostResponse) {
+	for i := range responses {
+		if responses[i].SettlementState != "" {
+			continue
+		}
+		if responses[i].NormalizedStatus() != types.OrderStatusMatched {
+			continue
+		}
+		if len(responses[i].TradeIDs) > 0 || len(responses[i].TransactionsHashes) > 0 {
+			responses[i].SettlementState = types.OrderSettlementMatched
+		}
+	}
+}
+
+// fillMissingTradeIDs 给"已撮合但没有 tradeIDs"的响应补上成交 ID。这种响应
+// 来自 order hash 对账：订单查询接口的 associate_trades 已被官方弃用，可能
+// 为空。补全失败不报错，响应保持原样。
+func (c *orderClientImpl) fillMissingTradeIDs(ctx context.Context, responses []types.OrderPostResponse) {
+	for i := range responses {
+		response := &responses[i]
+		if response.OrderID == "" || len(response.TradeIDs) > 0 || len(response.TransactionsHashes) > 0 {
+			continue
+		}
+		if !response.Accepted() || response.NormalizedStatus() != types.OrderStatusMatched {
+			continue
+		}
+		order, err := c.GetOrderContext(ctx, response.OrderID)
+		if err != nil || order == nil {
+			continue
+		}
+		ids, err := c.tradeIDsForOrder(ctx, *order)
+		if err != nil {
+			internal.LogWarn("按订单 %s 查询成交失败: %v", response.OrderID, err)
+			continue
+		}
+		response.TradeIDs = ids
+	}
+}
+
+// tradeIDsForOrder 找出一笔订单参与的成交。优先用订单自带的
+// associate_trades；为空并且订单有成交量时，按 market + asset 查询成交，再用
+// taker_order_id 和 maker_orders[].order_id 匹配。
+func (c *orderClientImpl) tradeIDsForOrder(ctx context.Context, order types.OpenOrder) ([]string, error) {
+	if len(order.AssociateTrades) > 0 {
+		return append([]string(nil), order.AssociateTrades...), nil
+	}
+	if order.SizeMatched.Float64() <= 0 {
+		return nil, nil
+	}
+	params := &types.ClobTradeParams{}
+	if market, err := types.ParseConditionID(string(order.ConditionID)); err == nil {
+		params.Market = market
+	} else {
+		return nil, fmt.Errorf("order %s has no usable market: %w", order.OrderID, err)
+	}
+	if token, err := types.ParseTokenID(order.TokenID); err == nil {
+		params.TokenID = token
+	}
+	if order.CreatedAt.Time != nil && !order.CreatedAt.Time.IsZero() {
+		// 留 60 秒余量，避免服务端时间和订单创建时间的偏差漏掉成交。
+		params.After = order.CreatedAt.Time.Unix() - 60
+	}
+	trades, err := c.GetTradesContext(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(trades))
+	for _, trade := range trades {
+		if tradeInvolvesOrder(trade, order.OrderID) {
+			ids = append(ids, trade.ID)
+		}
+	}
+	return uniqueStrings(ids), nil
+}
+
+func tradeInvolvesOrder(trade types.ClobTrade, orderID types.Keccak256) bool {
+	if trade.ID == "" {
+		return false
+	}
+	if strings.EqualFold(string(trade.TakerOrderID), string(orderID)) {
+		return true
+	}
+	for _, maker := range trade.MakerOrders {
+		if strings.EqualFold(string(maker.OrderID), string(orderID)) {
+			return true
+		}
+	}
+	return false
 }
 
 func boundedOrderWaitContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -265,15 +397,9 @@ func boundedOrderWaitContext(ctx context.Context) (context.Context, context.Canc
 	return context.WithTimeout(ctx, orderSettlementTimeout)
 }
 
-// resolveOrderTransactions 按官方 SDK 的兼容语义补全 matched 响应：如果服务端
-// 只给出 tradeIDs，则在一个批次级截止时间内等待交易哈希或明确失败。下单已经
-// 成功后，查询失败或超时都不会改写为提交失败。
-func (c *orderClientImpl) resolveOrderTransactions(responses []types.OrderPostResponse, timeout time.Duration) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	_ = c.resolveOrderTransactionsContext(ctx, responses)
-}
-
+// resolveOrderTransactionsContext 等待 matched 响应的链上结果：如果服务端只
+// 给出 tradeIDs，则在一个批次级截止时间内等待 CONFIRMED、交易哈希或持续的
+// FAILED。下单已经成功后，查询失败或超时都不会改写为提交失败。
 func (c *orderClientImpl) resolveOrderTransactionsContext(
 	ctx context.Context,
 	responses []types.OrderPostResponse,
@@ -302,7 +428,7 @@ func (c *orderClientImpl) resolveOrderTransactionsContext(
 		}
 		report := settlementForTradeIDs(responses[i].TradeIDs, trades, timing)
 		orderTimedOut := timing.SettlementTimedOut && !allTradeIDsResolved(responses[i].TradeIDs, trades)
-		if orderTimedOut {
+		if orderTimedOut && report.State != types.OrderSettlementFailed {
 			report.State = types.OrderSettlementTimeout
 		}
 		responses[i].TransactionsHashes = report.TransactionsHashes
@@ -336,9 +462,35 @@ func (c *orderClientImpl) waitForTradeIDs(
 	ids := uniqueStrings(tradeIDs)
 	latest := make(map[string]types.ClobTrade, len(ids))
 	resolved := make(map[string]struct{}, len(ids))
+	failedSince := make(map[string]time.Time)
 	timing := types.OrderResponseTiming{}
 	if len(ids) == 0 {
 		return latest, timing, nil
+	}
+	// observe 记录一笔成交的最新状态。FAILED 不是最终状态：第一次看到时只
+	// 记下时间，持续超过 orderFailedGrace 还没有 CONFIRMED 才算结束。
+	observe := func(id string, trade types.ClobTrade) {
+		if prev, ok := latest[id]; ok && trade.Status.Rank() < prev.Status.Rank() {
+			return
+		}
+		latest[id] = trade
+		if tradeExecutionResolved(trade) {
+			resolved[id] = struct{}{}
+			delete(failedSince, id)
+			return
+		}
+		if normalizeTradeStatus(trade.Status) != types.ClobTradeStatusFailed {
+			delete(failedSince, id)
+			return
+		}
+		since, seen := failedSince[id]
+		if !seen {
+			failedSince[id] = time.Now()
+			return
+		}
+		if time.Since(since) >= orderFailedGrace {
+			resolved[id] = struct{}{}
+		}
 	}
 
 	feed := c.baseClient.trades()
@@ -365,10 +517,10 @@ func (c *orderClientImpl) waitForTradeIDs(
 				continue
 			}
 			if trade, ok := feed.lookup(id); ok {
-				latest[id] = trade
-				if tradeExecutionResolved(trade) {
-					resolved[id] = struct{}{}
-				}
+				observe(id, trade)
+			} else if trade, ok := latest[id]; ok {
+				// 没有新事件时也要重新判断，FAILED 的等待时间才会到期。
+				observe(id, trade)
 			}
 		}
 		if len(resolved) == len(ids) {
@@ -378,7 +530,7 @@ func (c *orderClientImpl) waitForTradeIDs(
 		if !feedActive || !time.Now().Before(nextHTTPPoll) {
 			timing.PollCount++
 			nextHTTPPoll = time.Now().Add(httpInterval)
-			c.pollTradesOnce(ctx, ids, resolved, latest, &timing)
+			c.pollTradesOnce(ctx, ids, resolved, observe, &timing)
 			if len(resolved) == len(ids) {
 				return latest, timing, nil
 			}
@@ -386,6 +538,9 @@ func (c *orderClientImpl) waitForTradeIDs(
 
 		// 等待：推送唤醒、兜底轮询到点、或 ctx 结束。
 		sleep := httpInterval
+		if len(failedSince) > 0 && sleep > orderFailedGrace/4 {
+			sleep = orderFailedGrace / 4
+		}
 		if feedActive {
 			if until := time.Until(nextHTTPPoll); until < sleep {
 				sleep = until
@@ -413,7 +568,7 @@ func (c *orderClientImpl) pollTradesOnce(
 	ctx context.Context,
 	ids []string,
 	resolved map[string]struct{},
-	latest map[string]types.ClobTrade,
+	observe func(id string, trade types.ClobTrade),
 	timing *types.OrderResponseTiming,
 ) {
 	{
@@ -449,10 +604,7 @@ func (c *orderClientImpl) pollTradesOnce(
 				if !found {
 					return
 				}
-				latest[id] = trade
-				if tradeExecutionResolved(trade) {
-					resolved[id] = struct{}{}
-				}
+				observe(id, trade)
 			}()
 		}
 		wg.Wait()
@@ -555,8 +707,14 @@ func (c *orderClientImpl) getTradeByIDContext(ctx context.Context, id string) (t
 	return types.ClobTrade{}, false, nil
 }
 
+// tradeExecutionResolved 判断一笔成交是否已经有最终的链上结果。
+//
+// NEX 引擎：只有 CONFIRMED 是最终状态，交易哈希也到 CONFIRMED 才有。
+// 旧引擎：MINED 时就有交易哈希，所以"有哈希"也算结束。
+// FAILED 不在这里：它之后可以再出现 CONFIRMED，由 waitForTradeIDs 按
+// orderFailedGrace 处理。
 func tradeExecutionResolved(trade types.ClobTrade) bool {
-	return normalizeTradeStatus(trade.Status) == types.ClobTradeStatusFailed || trade.TransactionHash != ""
+	return normalizeTradeStatus(trade.Status) == types.ClobTradeStatusConfirmed || trade.TransactionHash != ""
 }
 
 func allTradeIDsResolved(tradeIDs []string, trades map[string]types.ClobTrade) bool {
@@ -566,7 +724,10 @@ func allTradeIDsResolved(tradeIDs []string, trades map[string]types.ClobTrade) b
 	}
 	for _, id := range ids {
 		trade, ok := trades[id]
-		if !ok || !tradeExecutionResolved(trade) {
+		if !ok {
+			return false
+		}
+		if !tradeExecutionResolved(trade) && normalizeTradeStatus(trade.Status) != types.ClobTradeStatusFailed {
 			return false
 		}
 	}

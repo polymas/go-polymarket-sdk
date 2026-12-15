@@ -35,7 +35,15 @@ type MarketBookEvent struct {
 	Bids      []MarketBookLevel `json:"bids"`
 	Asks      []MarketBookLevel `json:"asks"`
 	Timestamp string            `json:"timestamp"`
-	Hash      string            `json:"hash"`
+	// Deprecated: 官方在 2026-12-29 的维护窗口后把 hash 置为空字符串。
+	// 用 Epoch 和 Seq 发现丢消息，见 MarketSequencer。
+	Hash string `json:"hash"`
+	// Epoch 是发布实例的 UUID；变化表示发布端重启，计数器重置。订阅后的第一个
+	// 快照来自缓存，Epoch 为空。
+	Epoch string `json:"epoch"`
+	// Seq 是这个快照已经包含的最新档位变化序号。每个市场一个计数器，YES 和
+	// NO 共用。
+	Seq int64 `json:"seq"`
 }
 
 func (*MarketBookEvent) Type() MarketEventType { return MarketEventBook }
@@ -45,9 +53,14 @@ type MarketPriceChange struct {
 	Price   string          `json:"price"`
 	Size    string          `json:"size"`
 	Side    types.OrderSide `json:"side"`
-	Hash    string          `json:"hash"`
-	BestBid string          `json:"best_bid"`
-	BestAsk string          `json:"best_ask"`
+	// Deprecated: 2026-12-29 之后为空字符串。用 Epoch 和 Seq。
+	Hash    string `json:"hash"`
+	BestBid string `json:"best_bid"`
+	BestAsk string `json:"best_ask"`
+	// Epoch 和 Seq 标识这一次档位变化。同一个市场里 Seq 每次加 1；YES 的变化
+	// 和它镜像出来的 NO 变化用同一个 Seq。
+	Epoch string `json:"epoch"`
+	Seq   int64  `json:"seq"`
 }
 
 type MarketPriceChangeEvent struct {

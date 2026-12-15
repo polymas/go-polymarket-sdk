@@ -27,14 +27,29 @@ func (c *accountClientImpl) GetUSDCBalance() (float64, error) {
 
 // GetBalanceAllowance 获取余额授权信息。
 // V2 要求 asset_type + signature_type 两个 query 参数：
-//   - asset_type：COLLATERAL 查 pUSD，CONDITIONAL 查 CTF 份额
+//   - asset_type：这个方法固定查 COLLATERAL（pUSD）。份额用 GetAssetBalanceAllowance
 //   - signature_type：默认 0（按 EOA 查），Safe/Proxy 用户必须传 2/1 才查 proxy 的余额和授权
 func (c *accountClientImpl) GetBalanceAllowance() (*types.BalanceAllowance, error) {
 	return c.GetBalanceAllowanceContext(context.Background())
 }
 
 func (c *accountClientImpl) GetBalanceAllowanceContext(ctx context.Context) (*types.BalanceAllowance, error) {
-	// Validate API credentials
+	return c.balanceAllowance(ctx, internal.GetBalanceAllowance, types.AssetTypeCollateral, "")
+}
+
+// GetAssetBalanceAllowance 查询指定资产类型在 CLOB 侧的余额和授权。
+func (c *accountClientImpl) GetAssetBalanceAllowance(ctx context.Context, assetType types.AssetType, tokenID string) (*types.BalanceAllowance, error) {
+	return c.balanceAllowance(ctx, internal.GetBalanceAllowance, assetType, tokenID)
+}
+
+// RefreshAssetBalanceAllowance 让 CLOB 重新读取链上余额和授权后返回。
+func (c *accountClientImpl) RefreshAssetBalanceAllowance(ctx context.Context, assetType types.AssetType, tokenID string) (*types.BalanceAllowance, error) {
+	return c.balanceAllowance(ctx, internal.UpdateBalanceAllowance, assetType, tokenID)
+}
+
+// balanceAllowance 是 /balance-allowance 和 /balance-allowance/update 共用的请求。
+// 两个都是 GET；HMAC 只签 path，不含 query string。
+func (c *accountClientImpl) balanceAllowance(ctx context.Context, path string, assetType types.AssetType, tokenID string) (*types.BalanceAllowance, error) {
 	if c.baseClient.deriveCreds == nil {
 		return nil, fmt.Errorf("API credentials not set")
 	}
@@ -42,24 +57,30 @@ func (c *accountClientImpl) GetBalanceAllowanceContext(ctx context.Context) (*ty
 		return nil, fmt.Errorf("API credentials incomplete: key=%v, secret=%v, passphrase=%v",
 			c.baseClient.deriveCreds.Key != "", c.baseClient.deriveCreds.Secret != "", c.baseClient.deriveCreds.Passphrase != "")
 	}
-
-	// Polymarket HMAC 只签 path，不含 query string
-	requestArgs := &types.RequestArgs{
-		Method:      "GET",
-		RequestPath: internal.GetBalanceAllowance,
-		Body:        nil,
+	if assetType == "" {
+		assetType = types.AssetTypeCollateral
+	}
+	if assetType != types.AssetTypeCollateral && tokenID == "" {
+		return nil, fmt.Errorf("asset type %s requires a token id", assetType)
 	}
 
-	headers, err := internal.CreateLevel2Headers(c.baseClient.web3Client.GetSigner(), c.baseClient.deriveCreds, requestArgs)
+	headers, err := internal.CreateLevel2Headers(c.baseClient.web3Client.GetSigner(), c.baseClient.deriveCreds, &types.RequestArgs{
+		Method:      "GET",
+		RequestPath: path,
+		Body:        nil,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create headers: %w", err)
 	}
 
 	params := map[string]string{
-		"asset_type":     "COLLATERAL",
+		"asset_type":     string(assetType),
 		"signature_type": strconv.Itoa(int(c.baseClient.signatureType)),
 	}
-	return http.GetContext[types.BalanceAllowance](ctx, c.baseClient.baseURL, internal.GetBalanceAllowance, params, http.WithHeaders(headers), http.WithService("clob"))
+	if tokenID != "" {
+		params["token_id"] = tokenID
+	}
+	return http.GetContext[types.BalanceAllowance](ctx, c.baseClient.baseURL, path, params, http.WithHeaders(headers), http.WithService("clob"))
 }
 
 // UpdateBalanceAllowance 触发服务端重查链上 balance/allowance（强制索引刷新）。
@@ -71,29 +92,7 @@ func (c *accountClientImpl) UpdateBalanceAllowance(amount float64) (*types.Balan
 
 func (c *accountClientImpl) UpdateBalanceAllowanceContext(ctx context.Context, amount float64) (*types.BalanceAllowance, error) {
 	_ = amount
-	if c.baseClient.deriveCreds == nil {
-		return nil, fmt.Errorf("API credentials not set")
-	}
-	if c.baseClient.deriveCreds.Key == "" || c.baseClient.deriveCreds.Secret == "" || c.baseClient.deriveCreds.Passphrase == "" {
-		return nil, fmt.Errorf("API credentials incomplete: key=%v, secret=%v, passphrase=%v",
-			c.baseClient.deriveCreds.Key != "", c.baseClient.deriveCreds.Secret != "", c.baseClient.deriveCreds.Passphrase != "")
-	}
-
-	requestArgs := &types.RequestArgs{
-		Method:      "GET",
-		RequestPath: internal.UpdateBalanceAllowance,
-		Body:        nil,
-	}
-	headers, err := internal.CreateLevel2Headers(c.baseClient.web3Client.GetSigner(), c.baseClient.deriveCreds, requestArgs)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create headers: %w", err)
-	}
-
-	params := map[string]string{
-		"asset_type":     "COLLATERAL",
-		"signature_type": strconv.Itoa(int(c.baseClient.signatureType)),
-	}
-	return http.GetContext[types.BalanceAllowance](ctx, c.baseClient.baseURL, internal.UpdateBalanceAllowance, params, http.WithHeaders(headers), http.WithService("clob"))
+	return c.balanceAllowance(ctx, internal.UpdateBalanceAllowance, types.AssetTypeCollateral, "")
 }
 
 // GetNotifications 获取通知列表

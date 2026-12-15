@@ -147,7 +147,7 @@ func TestOrderbookFailuresMixedBatchLive(t *testing.T) {
 		t.Fatal("no active market satisfies the 0.05 USDC maker-notional safety limit")
 	}
 
-	before, err := client.GetOrders(nil, nil, &active.tokenID)
+	before, err := listOpenOrdersForToken(client, active.tokenID)
 	if err != nil {
 		t.Fatalf("list live-token orders before test: %v", err)
 	}
@@ -157,7 +157,7 @@ func TestOrderbookFailuresMixedBatchLive(t *testing.T) {
 	}
 
 	cleanupNewOrders := func() {
-		after, listErr := client.GetOrders(nil, nil, &active.tokenID)
+		after, listErr := listOpenOrdersForToken(client, active.tokenID)
 		if listErr != nil {
 			t.Logf("cleanup: list live-token orders: %v", listErr)
 			return
@@ -223,7 +223,7 @@ func TestOrderbookFailuresMixedBatchLive(t *testing.T) {
 		}
 	}
 
-	after, err := client.GetOrders(nil, nil, &active.tokenID)
+	after, err := listOpenOrdersForToken(client, active.tokenID)
 	if err != nil {
 		t.Fatalf("list live-token orders after test: %v", err)
 	}
@@ -240,4 +240,20 @@ func TestOrderbookFailuresMixedBatchLive(t *testing.T) {
 	}
 
 	t.Logf("summary: closed=%d invalid=%d active=%d total=%d", len(closed), 2, 1, len(orders))
+}
+
+// listOpenOrdersForToken 列出一个 token 的未结订单。CLOB 自 2026-12-14 起不接受
+// 只带 asset_id 的查询，所以先取全部未结订单再在本地过滤。
+func listOpenOrdersForToken(client Client, tokenID string) ([]types.OpenOrder, error) {
+	all, err := client.GetOrders(nil, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	matched := make([]types.OpenOrder, 0, len(all))
+	for _, order := range all {
+		if order.TokenID == tokenID {
+			matched = append(matched, order)
+		}
+	}
+	return matched, nil
 }

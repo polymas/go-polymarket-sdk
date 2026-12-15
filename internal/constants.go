@@ -123,11 +123,12 @@ const (
 
 // Pricing endpoints
 const (
-	MidPoint            = "/midpoint"
-	MidPoints           = "/midpoints"
-	Price               = "/price"
-	GetPrices           = "/prices"
-	GetPricesHistory    = "/prices-history" // GET, 历史价格时序，参数: market, startTs, endTs, interval, fidelity
+	MidPoint  = "/midpoint"
+	MidPoints = "/midpoints"
+	Price     = "/price"
+	GetPrices = "/prices"
+	// Deprecated: CLOB /prices-history 在 2026-12-11 下线（410）。SDK 改用 Data API /v2/prices-history。
+	GetPricesHistory    = "/prices-history"
 	GetSpread           = "/spread"
 	GetSpreads          = "/spreads"
 	GetLastTradePrice   = "/last-trade-price"

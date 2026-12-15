@@ -17,7 +17,12 @@ import (
 // MaxCancelOrdersPerRequest 是官方 DELETE /orders 当前允许的最大订单数。
 const MaxCancelOrdersPerRequest = 3000
 
-// GetOrders 获取活跃订单
+// ErrOrdersTokenFilterNeedsMarket 表示 GetOrders 只给了 tokenID 而没有给
+// conditionID。CLOB 不再接受这种查询。
+var ErrOrdersTokenFilterNeedsMarket = errors.New("clob: filtering open orders by tokenID requires conditionID (CLOB rejects asset_id without market since 2026-12-14)")
+
+// GetOrders 获取活跃订单。三个过滤条件都可以是 nil；tokenID 必须和
+// conditionID 一起使用。
 func (c *orderClientImpl) GetOrders(orderID *types.Keccak256, conditionID *types.Keccak256, tokenID *string) ([]types.OpenOrder, error) {
 	return c.GetOrdersContext(context.Background(), orderID, conditionID, tokenID)
 }
@@ -31,6 +36,12 @@ func (c *orderClientImpl) GetOrdersContext(ctx context.Context, orderID *types.K
 	if c.deriveCreds.Key == "" || c.deriveCreds.Secret == "" || c.deriveCreds.Passphrase == "" {
 		return nil, fmt.Errorf("API credentials incomplete: key=%v, secret=%v, passphrase=%v",
 			c.deriveCreds.Key != "", c.deriveCreds.Secret != "", c.deriveCreds.Passphrase != "")
+	}
+
+	// 官方自 2026-12-14 起要求：按 asset_id 过滤时必须同时给 market，否则
+	// 返回 400 "asset_id requires market"。在本地先拦住，错误更明确。
+	if tokenID != nil && *tokenID != "" && (conditionID == nil || *conditionID == "") {
+		return nil, ErrOrdersTokenFilterNeedsMarket
 	}
 
 	params := make(map[string]string)
@@ -99,9 +110,9 @@ func (c *orderClientImpl) CreateAndPostOrdersContext(ctx context.Context, orderA
 	})
 }
 
-// CreateAndPostOrdersInstant 只等待 CLOB 的 POST /orders 响应，不等待异步
-// trade settlement，也不在网络结果不明确时自动轮询订单。返回的 unknown 或
-// NeedsSettlement 结果可稍后传给 AwaitOrderResults。
+// CreateAndPostOrdersInstant 只等待 CLOB 的 POST /orders 响应，不等待链上
+// 结算，也不在网络结果不明确时自动轮询订单。unknown 结果稍后传给
+// AwaitOrderResults 对账；需要交易哈希时传给 AwaitOrderSettlements。
 func (c *orderClientImpl) CreateAndPostOrdersInstant(
 	orderArgsList []types.OrderArgs,
 	orderTypes []types.OrderType,
@@ -118,8 +129,9 @@ func (c *orderClientImpl) CreateAndPostOrdersInstantContext(ctx context.Context,
 	})
 }
 
-// CreateAndPostOrdersAndWait 提交后自动完成 unknown order-hash 对账和异步成交
-// 查询。ctx 可以设置更短 deadline；未设置时 SDK 最多等待 30 秒。
+// CreateAndPostOrdersAndWait 提交后自动完成 unknown order-hash 对账。接单结果
+// 明确后是否继续等链上结果由 WithSettlementWait 决定，默认不等。ctx 可以设置
+// 更短 deadline；未设置时 SDK 最多等待 30 秒。
 func (c *orderClientImpl) CreateAndPostOrdersAndWait(
 	ctx context.Context,
 	orderArgsList []types.OrderArgs,

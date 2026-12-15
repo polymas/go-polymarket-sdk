@@ -71,6 +71,11 @@ func isTopLevelHTTP4xx(err error) bool {
 	if sdkerrors.IsAmbiguousOutcome(err) {
 		return false
 	}
+	// 撮合引擎的限制响应（重启 425、post-only 阶段和交易关闭的 503）是明确
+	// 拒绝：订单没有被接收，不需要按 order hash 对账。
+	if _, restricted := sdkerrors.TradingRestrictionOf(err); restricted {
+		return true
+	}
 	var apiErr *sdkerrors.APIError
 	if errors.As(err, &apiErr) {
 		return apiErr.Status >= 400 && apiErr.Status < 500
@@ -528,7 +533,7 @@ func (c *orderClientImpl) postOrdersBatchV2OnceWithAmountsContext(ctx context.Co
 		}
 		settlementStart := time.Now()
 		settlementCtx, cancel := context.WithTimeout(ctx, orderSettlementTimeout)
-		_ = c.resolveOrderTransactionsContext(settlementCtx, resp)
+		_ = c.settleResponses(settlementCtx, resp)
 		cancel()
 		settlementDuration = time.Since(settlementStart)
 	}
@@ -626,7 +631,9 @@ func (c *orderClientImpl) reconcileAmbiguousPostContext(
 	if remaining < 0 {
 		remaining = 0
 	}
-	c.resolveOrderTransactions(results, remaining)
+	settleCtx, settleCancel := context.WithTimeout(parent, remaining)
+	_ = c.settleResponses(settleCtx, results)
+	settleCancel()
 	settlementDuration := time.Since(settlementStart)
 	for i := range results {
 		if len(results[i].TradeIDs) > 0 && results[i].Timing.SettlementWaitDuration == 0 {

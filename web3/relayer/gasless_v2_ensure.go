@@ -321,6 +321,18 @@ func (c *GaslessClient) callERC20Uint(ctx context.Context, token common.Address,
 	return v, nil
 }
 
+// minUnlimitedAllowance 是"算作最大额度"的下限：2^255。
+//
+// 官方从 2026-12-29 起只接受最大额度的 pUSD 授权，额度有限的钱包下单会被
+// 拒绝，即使额度够这一单。SDK 自己授权时用 2^256-1；用 2^255 做下限而不是
+// 精确比较，是因为有的 ERC20 实现会在转账时扣减最大额度。
+var minUnlimitedAllowance = new(big.Int).Lsh(big.NewInt(1), 255)
+
+// pusdAllowanceUnlimited 判断 pUSD 授权是否算最大额度。
+func pusdAllowanceUnlimited(v *big.Int) bool {
+	return v != nil && v.Cmp(minUnlimitedAllowance) >= 0
+}
+
 // missing 把缺失项格式化成人话列表，给 IsV2Ready / 调试用。
 // 列表为空 ⇔ EnsureV2Ready 是 no-op。
 func (s *v2State) missing() []string {
@@ -335,8 +347,11 @@ func (s *v2State) missing() []string {
 		}
 	}
 	for _, sp := range pusdSpendersV2() {
-		if v := s.pusdAllow[sp]; v == nil || v.Sign() == 0 {
+		switch v := s.pusdAllow[sp]; {
+		case v == nil || v.Sign() == 0:
 			out = append(out, fmt.Sprintf("pUSD→%s approve 缺", sp.Hex()))
+		case !pusdAllowanceUnlimited(v):
+			out = append(out, fmt.Sprintf("pUSD→%s approve 不是最大额度 (当前 %s，将补成最大)", sp.Hex(), v.String()))
 		}
 	}
 	for _, op := range ctfOperatorsV2() {
@@ -385,7 +400,7 @@ func (c *GaslessClient) buildEnsureBatch(safe common.Address, state *v2State) ([
 
 	// 2) pUSD allowances 缺啥补啥
 	for _, sp := range pusdSpendersV2() {
-		if v := state.pusdAllow[sp]; v == nil || v.Sign() == 0 {
+		if !pusdAllowanceUnlimited(state.pusdAllow[sp]) {
 			data, err := packApproveMax(sp)
 			if err != nil {
 				return nil, fmt.Errorf("pack approve pUSD→%s: %w", sp.Hex(), err)

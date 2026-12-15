@@ -3,12 +3,9 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"math/big"
-	"net/http"
 	"os"
 	"strings"
 
@@ -17,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/polymas/go-polymarket-sdk/clob"
+	"github.com/polymas/go-polymarket-sdk/data"
 	"github.com/polymas/go-polymarket-sdk/internal"
 	"github.com/polymas/go-polymarket-sdk/types"
 	"github.com/polymas/go-polymarket-sdk/web3"
@@ -123,17 +121,20 @@ func weiToFloat(v *big.Int, dec int) float64 {
 	return f
 }
 
+// fetchPositions 用 SDK 的 data 客户端读取持仓（Data API v2）。直连 v1 的
+// /positions 已在 2026-11-02 下线。
 func fetchPositions(addr string) ([]position, error) {
-	url := "https://data-api.polymarket.com/positions?user=" + addr + "&sizeThreshold=0.000001&limit=500"
-	resp, err := http.Get(url)
+	rows, err := data.NewClient().GetPositions(types.EthAddress(addr))
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	var out []position
-	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, fmt.Errorf("decode: %w body=%s", err, truncStr(string(body), 200))
+	out := make([]position, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, position{
+			Asset: row.TokenID, ConditionID: string(row.ConditionID), Outcome: row.Outcome,
+			Size: row.Size, AvgPrice: row.AvgPrice, CurPrice: row.CurrentPrice,
+			CashPnl: row.CashPnL, Title: row.Title,
+		})
 	}
 	return out, nil
 }

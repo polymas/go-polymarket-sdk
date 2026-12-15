@@ -119,3 +119,21 @@ func TestTradeFeedDoesNotRegressResolvedTrade(t *testing.T) {
 		t.Fatal("empty trade ID must not be stored")
 	}
 }
+
+// NEX 的事件可能乱序：晚到的 MATCHED 不能覆盖 FAILED，FAILED 之后的 CONFIRMED 要接受。
+func TestTradeFeedOrdersNEXStates(t *testing.T) {
+	feed := newTradeFeed()
+	feed.record(types.ClobTrade{ID: "t", Status: "FAILED"})
+	feed.record(types.ClobTrade{ID: "t", Status: "MATCHED"})
+	if got, _ := feed.lookup("t"); got.Status != types.ClobTradeStatusFailed {
+		t.Fatalf("late MATCHED overwrote FAILED: %+v", got)
+	}
+	feed.record(types.ClobTrade{ID: "t", Status: "CONFIRMED", TransactionHash: types.Keccak256(testTxHash)})
+	if got, _ := feed.lookup("t"); got.Status != types.ClobTradeStatusConfirmed || got.TransactionHash == "" {
+		t.Fatalf("CONFIRMED after FAILED was rejected: %+v", got)
+	}
+	feed.record(types.ClobTrade{ID: "t", Status: "FAILED"})
+	if got, _ := feed.lookup("t"); got.Status != types.ClobTradeStatusConfirmed {
+		t.Fatalf("late FAILED overwrote CONFIRMED: %+v", got)
+	}
+}

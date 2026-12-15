@@ -53,10 +53,16 @@ func (f *tradeFeed) record(trade types.ClobTrade) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.armed = true
-	// 同一 trade 只允许状态前进：已经拿到 transaction_hash 的不被后到的
-	// 早期事件（乱序到达的 MATCHED）覆盖。
-	if prev, ok := f.entries[trade.ID]; ok && tradeExecutionResolved(prev.trade) && !tradeExecutionResolved(trade) {
-		return
+	// 同一 trade 只允许状态前进。NEX 的事件可能乱序：晚到的 MATCHED 不能
+	// 覆盖 FAILED 或 CONFIRMED；FAILED 之后的 CONFIRMED 要接受；第二个
+	// CONFIRMED 可以带新的 transaction_hash，也要接受。
+	if prev, ok := f.entries[trade.ID]; ok {
+		if trade.Status.Rank() < prev.trade.Status.Rank() {
+			return
+		}
+		if trade.Status.Rank() == prev.trade.Status.Rank() && prev.trade.TransactionHash != "" && trade.TransactionHash == "" {
+			return
+		}
 	}
 	f.entries[trade.ID] = tradeFeedEntry{trade: trade, recorded: now}
 	if len(f.entries) > tradeFeedPruneThreshold {

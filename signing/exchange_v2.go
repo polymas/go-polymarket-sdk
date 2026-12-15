@@ -5,7 +5,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
-// V2 Exchange EIP-712 常量。仅定义，未接线 —— Phase 2 再实现 BuildSignedOrderV2。
+// V2 / V3 Exchange EIP-712 常量。由 exchange_v2_builder.go 的订单构造和签名函数使用。
 // 参考：https://docs.polymarket.com/v2-migration
 //
 // 关键差异（相对 V1）：

@@ -46,6 +46,10 @@ type Client interface {
 	GetRevisionsContext(ctx context.Context, questionID types.Keccak256, limit int) ([]types.RevisionPayload, error)
 	GetOpenInterest(conditionIDs []string) ([]types.OpenInterest, error)
 	GetOpenInterestContext(ctx context.Context, conditionIDs []string) ([]types.OpenInterest, error)
+	// GetPricesHistory 返回 token 的历史价格（GET /v2/prices-history），自动翻页。
+	// 它替代 2026-12-11 下线的 CLOB /prices-history。
+	GetPricesHistory(tokenID string, query types.PricesHistoryQuery) ([]types.PricePoint, error)
+	GetPricesHistoryContext(ctx context.Context, tokenID string, query types.PricesHistoryQuery) ([]types.PricePoint, error)
 	GetLiveVolume(eventID int) ([]types.LiveVolume, error)
 	GetLiveVolumeContext(ctx context.Context, eventID int) ([]types.LiveVolume, error)
 	GetClosedPositions(user types.EthAddress, options ClosedPositionsOptions) ([]types.ClosedPosition, error)

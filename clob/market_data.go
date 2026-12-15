@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/polymas/go-polymarket-sdk/internal"
+	"github.com/polymas/go-polymarket-sdk/internal/pricehistory"
 	http "github.com/polymas/go-polymarket-sdk/internal/transport"
 	"github.com/polymas/go-polymarket-sdk/types"
 )
@@ -94,13 +95,13 @@ func payloadSnippet(body []byte) string {
 	return string(body[:max]) + "...(truncated)"
 }
 
-// PricesHistoryOptions 为 GET /prices-history 提供的可选参数
-// 参考: https://docs.polymarket.com/developers/CLOB/timeseries
+// PricesHistoryOptions 是 GetPricesHistory 的可选参数。至少要给 Interval 或
+// StartTs 中的一个。
 type PricesHistoryOptions struct {
 	StartTs  *int64 // 仅返回此 Unix 时间戳之后的数据
 	EndTs    *int64 // 仅返回此 Unix 时间戳之前的数据
 	Interval string // 聚合间隔: max, all, 1m, 1w, 1d, 6h, 1h
-	Fidelity *int   // 精度（分钟），默认 1
+	Fidelity *int   // 粒度（分钟）。换算成 bucket_seconds 发给 Data API
 }
 
 // PricesHistoryOption 函数选项类型
@@ -732,13 +733,28 @@ func getLastTradesPricesContext(ctx context.Context, baseURL string, tokenIDs []
 	return result, nil
 }
 
-// GetPricesHistory 获取市场的历史价格时序（GET /prices-history）
-// market 为必填的 asset id；可选参数见 PricesHistoryOption
+// pricesHistoryBaseURL 是价格历史接口所在的服务（var 便于测试替换）。
+var pricesHistoryBaseURL = internal.DataAPIDomain
+
+// GetPricesHistory 获取 token 的历史价格时序。market 是 token id。
+//
+// CLOB 的 GET /prices-history 在 2026-12-11 下线（返回 410）。这个方法现在
+// 调用 Data API 的 GET /v2/prices-history，并把结果转换成原来的格式，所以
+// 调用方不用改代码。行为差异：
+//   - Fidelity（分钟）换算成 bucket_seconds。服务端对每个时间窗口有最小粒度
+//     限制（例如 1w 至少 300 秒），低于限制会返回 400。
+//   - 最后一个点是当前价格，不对齐粒度。
+//
+// 新代码请直接用 data.Client.GetPricesHistory，它还支持 as_of 窗口。
 func (c *marketDataClientImpl) GetPricesHistory(market string, opts ...PricesHistoryOption) (*types.PricesHistoryResponse, error) {
 	return c.GetPricesHistoryContext(context.Background(), market, opts...)
 }
 
 func (c *marketDataClientImpl) GetPricesHistoryContext(ctx context.Context, market string, opts ...PricesHistoryOption) (*types.PricesHistoryResponse, error) {
+	return getPricesHistoryV2(ctx, market, opts)
+}
+
+func getPricesHistoryV2(ctx context.Context, market string, opts []PricesHistoryOption) (*types.PricesHistoryResponse, error) {
 	if market == "" {
 		return nil, fmt.Errorf("market is required")
 	}
@@ -746,20 +762,25 @@ func (c *marketDataClientImpl) GetPricesHistoryContext(ctx context.Context, mark
 	for _, f := range opts {
 		f(options)
 	}
-	params := map[string]string{"market": market}
+	query := pricehistory.Query{TokenID: market, Interval: options.Interval}
 	if options.StartTs != nil {
-		params["startTs"] = strconv.FormatInt(*options.StartTs, 10)
+		query.Start = *options.StartTs
 	}
 	if options.EndTs != nil {
-		params["endTs"] = strconv.FormatInt(*options.EndTs, 10)
-	}
-	if options.Interval != "" {
-		params["interval"] = options.Interval
+		query.End = *options.EndTs
 	}
 	if options.Fidelity != nil {
-		params["fidelity"] = strconv.Itoa(*options.Fidelity)
+		query.BucketSeconds = *options.Fidelity * 60
 	}
-	return http.GetContext[types.PricesHistoryResponse](ctx, c.baseClient.baseURL, internal.GetPricesHistory, params, http.WithService("clob"))
+	points, err := pricehistory.Fetch(ctx, pricesHistoryBaseURL, query)
+	if err != nil {
+		return nil, err
+	}
+	history := make([]types.MarketPricePoint, len(points))
+	for i, point := range points {
+		history[i] = types.MarketPricePoint{T: point.Timestamp, P: point.Price}
+	}
+	return &types.PricesHistoryResponse{History: history}, nil
 }
 
 // GetTime 获取服务器时间
@@ -1073,27 +1094,7 @@ func (c *readonlyMarketDataClientImpl) GetPricesHistory(market string, opts ...P
 }
 
 func (c *readonlyMarketDataClientImpl) GetPricesHistoryContext(ctx context.Context, market string, opts ...PricesHistoryOption) (*types.PricesHistoryResponse, error) {
-	if market == "" {
-		return nil, fmt.Errorf("market is required")
-	}
-	options := &PricesHistoryOptions{}
-	for _, f := range opts {
-		f(options)
-	}
-	params := map[string]string{"market": market}
-	if options.StartTs != nil {
-		params["startTs"] = strconv.FormatInt(*options.StartTs, 10)
-	}
-	if options.EndTs != nil {
-		params["endTs"] = strconv.FormatInt(*options.EndTs, 10)
-	}
-	if options.Interval != "" {
-		params["interval"] = options.Interval
-	}
-	if options.Fidelity != nil {
-		params["fidelity"] = strconv.Itoa(*options.Fidelity)
-	}
-	return http.GetContext[types.PricesHistoryResponse](ctx, c.readonlyBaseClient.baseURL, internal.GetPricesHistory, params, http.WithService("clob"))
+	return getPricesHistoryV2(ctx, market, opts)
 }
 
 // GetTime 获取服务器时间（只读客户端实现）

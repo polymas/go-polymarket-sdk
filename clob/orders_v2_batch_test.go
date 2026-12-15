@@ -270,6 +270,10 @@ func TestIsTopLevelHTTP4xx(t *testing.T) {
 		{"typed 4xx", apiErr, true},
 		{"typed 4xx wrapped", fmt.Errorf("post orders: %w", apiErr), true},
 		{"typed 5xx", &sdkerrors.APIError{Status: 503, Path: "/orders"}, false},
+		// 撮合引擎的限制响应是明确拒绝，不是结果未知。
+		{"engine restarting 425", &sdkerrors.APIError{Status: 425, Path: "/orders"}, true},
+		{"post-only mode 503", &sdkerrors.APIError{Status: 503, Path: "/orders", ErrorCode: "post_only_mode"}, true},
+		{"trading disabled 503", fmt.Errorf("post orders: %w", &sdkerrors.APIError{Status: 503, Path: "/orders", Message: "trading is disabled"}), true},
 		{"ambiguous wrapping 4xx", &sdkerrors.AmbiguousOutcomeError{
 			Operation: "post orders", Cause: apiErr,
 		}, false},

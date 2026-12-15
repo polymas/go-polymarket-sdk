@@ -330,4 +330,80 @@ v1.46.2 及以前自检通过的钱包没有 V3 的 auto-claim 授权，V3 赢�
 - `web3.GetTokenBalance` 按 token id 自动选择合约，V3 token 查 `PositionTokensV3`，其余查 ConditionalTokens。两个合约的 token id 和精度（6 位）相同，调用方不用改代码。
 - `chainws.Tracker` 同时计入 `PositionTokensV3` 的 `TransferSingle` / `TransferBatch`。v1.46.1 及以前，V3 头寸的转入转出不会记进持仓。
 
-gasless 赎回（`RedeemPositions`）仍只支持旧 ConditionalTokens。V3 仓位不要放进赎回批次，否则整批 revert。
+gasless 赎回（`RedeemPositions`）从 v1.47.0 起支持 V3 仓位（见上面的"直接赎回"）。v1.46.x 及以前只支持旧 ConditionalTokens，V3 仓位放进赎回批次会整批 revert。
+
+## 2026-12-15 — NEX 撮合引擎和官方接口下线
+
+背景：Polymarket 在 2026-12-14 上线 NEX 撮合引擎，并在 12-11 到 12-14 下线了一批旧接口。官方说明见 <https://docs.polymarket.com/changelog> 和 <https://docs.polymarket.com/nex/trading-reference.md>。
+
+### 结算等待的默认行为变了（不兼容）
+
+NEX 把撮合和链上结算分开：
+
+- `POST /orders` 的响应不再带 `transactionsHashes`。
+- 成交状态只有 `MATCHED → CONFIRMED` 或 `FAILED`，没有 `MINED`。交易哈希到 `CONFIRMED` 才有。
+- `FAILED` 不是最终状态，之后可以再出现 `CONFIRMED`。
+
+旧版 SDK 的等待条件是"有交易哈希或 `FAILED`"。在 NEX 下，这会让每一笔吃单等到链上确认或等满 30 秒，并且把后来成功的成交报告为失败。
+
+新行为：
+
+| 方法 | v1.47.0 及以前 | 现在 |
+|---|---|---|
+| `AwaitOrderResults` / `AwaitOrderResult` | 对账，然后等交易哈希 | 只对账。已撮合的响应 `SettlementState = matched`，立刻返回 |
+| `...AndWait`、非 Instant 的 `CreateAndPostOrders` / `PostOrder` / `CreateAndPostMarketOrder` | 等交易哈希 | 接单结果明确后立刻返回 |
+| `AwaitOrderSettlements`（新增） | — | 对账，然后等到每笔成交有链上结果 |
+| `WaitForOrderFillSettlement` | 等交易哈希或 `FAILED` | 等 `CONFIRMED`、交易哈希，或者 `FAILED` 持续超过 10 秒 |
+| `OrderPostResponse.NeedsFollowUp()` | unknown，或者已撮合但没有哈希 | 只有 unknown |
+| `OrderPostResponse.NeedsSettlement()` | 已撮合但没有哈希 | 含义不变（另外排除 `confirmed`） |
+
+迁移：
+
+- 下单后只用 `Status`、`MakingAmount`、`TakingAmount`、`TradeIDs` 的调用方不用改，延迟会变低。
+- 把 `NeedsFollowUp()` 当作"结果不明确"的调用方不用改；现在它不再因为"还没有上链"返回 true。
+- 必须拿到交易哈希的调用方有两个选择：在后台对同一批响应调用 `AwaitOrderSettlements`；或者创建客户端时传 `clob.WithSettlementWait(types.SettlementWaitConfirmed)` 恢复旧行为。不要在下单热路径上等链上结果。
+- 下单响应里的 `TransactionsHashes` 在 NEX 市场上是空的。按哈希去重的代码要改成按 `(trade_id, order_id)` 去重。
+- `types.ClobTradeStatusMined`、`ClobTradeStatusRetrying`、`OrderSettlementMined` 只在旧引擎出现。
+
+其他相关变化：
+
+- `RecordTradeUpdate` 按状态顺序接收事件：晚到的 `MATCHED` 不会覆盖 `FAILED` 或 `CONFIRMED`，`FAILED` 之后的 `CONFIRMED` 会被接受。
+- `OpenOrder.AssociateTrades` 标记为 Deprecated（官方 12-14 起弃用）。`AwaitOrderSettlements` 在这个字段为空时，按 market + asset 查询成交，再用 `taker_order_id` / `maker_orders[].order_id` 匹配。
+- 引擎重启（HTTP 425）、post-only 阶段（HTTP 503 `post_only_mode`）、交易关闭（HTTP 503 `trading is disabled`）现在算明确拒绝：订单状态是 `not_submitted`，不再走最长 30 秒的 order hash 对账。用 `errors.TradingRestrictionOf(err)` 判断是哪一种和要等多久。
+
+### `GetOrders` 只传 tokenID 会在本地报错（不兼容）
+
+官方自 12-14 起要求 `GET /data/orders` 按 `asset_id` 过滤时必须同时给 `market`，否则返回 400。`GetOrders(nil, nil, &tokenID)` 现在直接返回 `clob.ErrOrdersTokenFilterNeedsMarket`，不发请求。
+
+迁移：同时传 conditionID；或者 `GetOrders(nil, nil, nil)` 取全部未结订单再在本地按 `TokenID` 过滤。
+
+### `clob.GetPricesHistory` 改走 Data API
+
+CLOB 的 `GET /prices-history` 在 12-11 下线（返回 410）。`clob.GetPricesHistory` 现在调用 Data API 的 `GET /v2/prices-history` 并转换成原来的 `t` / `p` 格式，方法签名不变。
+
+差异：
+
+- `WithPricesHistoryFidelity(分钟)` 换算成 `bucket_seconds`。服务端对每个时间窗口有最小粒度限制（实测 `1w` 至少 300 秒），低于限制返回 400。
+- 最后一个点是当前价格，不对齐粒度。
+- 必须给 `Interval` 或 `StartTs` 中的一个。
+
+新代码用 `data.Client.GetPricesHistory(tokenID, types.PricesHistoryQuery{...})`，它另外支持 `AsOf` 窗口并返回每个点的实际粒度。
+
+### pUSD 授权必须是最大额度
+
+官方从 2026-12-29 起只接受最大额度的 pUSD 授权；额度有限的钱包下单会被拒绝，即使额度够这一单。
+
+`IsV2Ready` / `EnsureV2Ready` 以前只在额度等于 0 时补授权。现在额度小于 2^255 就算缺失，会补成 2^256-1。行为变化：以前被判为"已就绪"的有限额度钱包，现在 `IsV2Ready` 返回 false，`EnsureV2Ready` 会多发授权交易。12-29 之前要对所有实盘钱包跑一次 `EnsureV2Ready`。
+
+### 新增（兼容）
+
+- 行情事件 `MarketBookEvent` 和 `MarketPriceChange` 增加 `Epoch`、`Seq`。`Hash` 标记为 Deprecated（官方 12-29 起置为空字符串）。`websocket.MarketSequencer` 按官方规则判断消息是否连续，返回 apply / drop / resync。
+- `types.GammaMarket` 增加 `Version`、`PositionIDs`、`ResolutionStatus`、`ResolutionMechanism`、`FeeType`、`FeeSchedule`，以及 `IsProtocolV2()`、`AssetIDs()`、`IsResolved()`。Protocol V2 市场（SDK 里叫 Exchange V3）不填 `UmaResolutionStatus`。
+- `clob.GetAssetBalanceAllowance` / `RefreshAssetBalanceAllowance` 支持 `CONDITIONAL` 和 `CONDITIONAL-V2`；`types.ConditionalAssetType(tokenID)` 按 token 选类型。`BalanceAllowance` 增加 `Allowances`。
+- `errors.ClassifyOrderReject(msg)` 把逐单拒绝文本归类，覆盖 NEX 新增的原因（账户冻结、暂停、未注册、未结订单上限、撮合工作量上限、延迟持有期间被拒）。
+- `clob.OrderClient` 和 `clob.AccountClient`、`data.Client` 接口各增加了方法。自己实现这些接口的代码（例如测试替身）要补上新方法。
+
+### 没有做的
+
+- V3 市场的 split / merge（Router）。没有业务调用，并且需要实盘资金验证。
+- PolyBolt（替代 RTDS 参考价格）、心跳接口、Data API 的 `/v2/positions/snapshot`、`/v2/tokens`、`/v2/resolutions`。

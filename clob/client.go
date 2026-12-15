@@ -27,8 +27,13 @@ type OrderClient interface {
 	WaitForOrderFillSettlement(ctx context.Context, response types.OrderPostResponse) (*types.OrderFillSettlement, error)
 	AwaitOrderResult(ctx context.Context, response types.OrderPostResponse) (*types.OrderPostResponse, error)
 	AwaitOrderResults(ctx context.Context, responses []types.OrderPostResponse) ([]types.OrderPostResponse, error)
+	// AwaitOrderSettlements 在 AwaitOrderResults 的基础上继续等到每笔成交有
+	// 链上结果，不受 WithSettlementWait 影响。用于必须拿到交易哈希的场景；
+	// 不要放在下单热路径上。
+	AwaitOrderSettlements(ctx context.Context, responses []types.OrderPostResponse) ([]types.OrderPostResponse, error)
 	// RecordTradeUpdate 把 user WebSocket 频道推送的 trade 事件喂给 SDK。喂入后
-	// 结算等待（AndWait / AwaitOrderResults / WaitForOrderFillSettlement）优先
+	// 结算等待（AwaitOrderSettlements / WaitForOrderFillSettlement，以及设置了
+	// SettlementWaitConfirmed 的 AndWait / AwaitOrderResults）优先
 	// 消费推送，HTTP 轮询退化为 2 秒一次的兜底。用 websocket.UserTradeEvent 的
 	// ToClobTrade 转换后传入即可；从不调用则保持纯轮询行为。
 	RecordTradeUpdate(trade types.ClobTrade)
@@ -110,6 +115,12 @@ type AccountClient interface {
 	GetBalanceAllowanceContext(ctx context.Context) (*types.BalanceAllowance, error)
 	UpdateBalanceAllowance(amount float64) (*types.BalanceAllowance, error)
 	UpdateBalanceAllowanceContext(ctx context.Context, amount float64) (*types.BalanceAllowance, error)
+	// GetAssetBalanceAllowance 查询指定资产类型在 CLOB 侧的余额和授权。
+	// COLLATERAL 不需要 tokenID；CONDITIONAL / CONDITIONAL-V2 必须给 tokenID
+	// （可以用 types.ConditionalAssetType(tokenID) 选类型）。
+	GetAssetBalanceAllowance(ctx context.Context, assetType types.AssetType, tokenID string) (*types.BalanceAllowance, error)
+	// RefreshAssetBalanceAllowance 让 CLOB 重新读取链上余额和授权后返回。
+	RefreshAssetBalanceAllowance(ctx context.Context, assetType types.AssetType, tokenID string) (*types.BalanceAllowance, error)
 	GetNotifications(limit int, offset int) ([]types.Notification, error)
 	GetNotificationsContext(ctx context.Context, limit int, offset int) ([]types.Notification, error)
 	DropNotifications(notificationIDs []string) error
@@ -167,6 +178,9 @@ type baseClient struct {
 	negRisk       *negRiskCache
 	web3Client    web3.Client // 保存 Web3Client 引用（可能为nil，用于只读客户端）
 
+	// settlementWait 是等待路径的默认级别，见 WithSettlementWait。
+	settlementWait types.SettlementWait
+
 	tradeFeedOnce sync.Once
 	tradeFeed     *tradeFeed // 业务层喂入的 user channel trade 事件，见 RecordTradeUpdate
 }
@@ -192,6 +206,17 @@ type ClientOption func(*baseClient)
 // Deprecated: V2 is the default; omit this option.
 func WithV2() ClientOption {
 	return func(*baseClient) {}
+}
+
+// WithSettlementWait 设置下单等待路径在撮合之后是否继续等链上结果。
+//
+// 默认是 types.SettlementWaitMatched：AndWait、AwaitOrderResults 和非 Instant
+// 的 CreateAndPostOrders 在接单结果明确后立刻返回。传
+// types.SettlementWaitConfirmed 可以恢复 v1.47.0 及更早版本的行为（等到有
+// 交易哈希，最长 30 秒）。只想对个别订单等链上结果时，保持默认值并调用
+// AwaitOrderSettlements。
+func WithSettlementWait(level types.SettlementWait) ClientOption {
+	return func(c *baseClient) { c.settlementWait = level }
 }
 
 // readonlyBaseClient 只读客户端的基础结构，不包含认证相关字段

@@ -135,14 +135,13 @@ type PriceHistory struct {
 	History []TimeseriesPoint `json:"history"`
 }
 
-// MarketPricePoint 表示 CLOB /prices-history 返回的单个价格点（API 字段名为 t/p）
-// 参考: https://docs.polymarket.com/developers/CLOB/timeseries
+// MarketPricePoint 是 clob.GetPricesHistory 返回的价格点（沿用旧 CLOB 接口的 t/p 格式）。
 type MarketPricePoint struct {
 	T int64   `json:"t"` // Unix 时间戳（秒）
 	P float64 `json:"p"` // 价格
 }
 
-// PricesHistoryResponse 表示 GET /prices-history 的响应
+// PricesHistoryResponse 是 clob.GetPricesHistory 的返回值。
 type PricesHistoryResponse struct {
 	History []MarketPricePoint `json:"history"`
 }
@@ -466,20 +465,23 @@ func (s OrderStatus) IsTerminal() bool {
 
 // OpenOrder 表示开放订单
 type OpenOrder struct {
-	OrderID         Keccak256    `json:"id"` // alias: id
-	Status          string       `json:"status"`
-	RawStatus       string       `json:"-"`
-	Owner           string       `json:"owner"`
-	MakerAddress    string       `json:"maker_address"`
-	ConditionID     Keccak256    `json:"market"`   // alias: market
-	TokenID         string       `json:"asset_id"` // alias: asset_id
-	Side            OrderSide    `json:"side"`
-	OriginalSize    FloatString  `json:"original_size"`
-	SizeMatched     FloatString  `json:"size_matched"` // alias: size_matched (not filled_size)
-	Price           FloatString  `json:"price"`
-	Outcome         string       `json:"outcome"`
-	Expiration      NullableTime `json:"expiration"`
-	OrderType       string       `json:"order_type"` // GTC or GTD
+	OrderID      Keccak256    `json:"id"` // alias: id
+	Status       string       `json:"status"`
+	RawStatus    string       `json:"-"`
+	Owner        string       `json:"owner"`
+	MakerAddress string       `json:"maker_address"`
+	ConditionID  Keccak256    `json:"market"`   // alias: market
+	TokenID      string       `json:"asset_id"` // alias: asset_id
+	Side         OrderSide    `json:"side"`
+	OriginalSize FloatString  `json:"original_size"`
+	SizeMatched  FloatString  `json:"size_matched"` // alias: size_matched (not filled_size)
+	Price        FloatString  `json:"price"`
+	Outcome      string       `json:"outcome"`
+	Expiration   NullableTime `json:"expiration"`
+	OrderType    string       `json:"order_type"` // GTC or GTD
+	// Deprecated: 官方自 2026-12-14 起弃用 associate_trades，不保证有值。
+	// 需要成交明细时用 GetTrades 按 market 查询，再按 taker_order_id /
+	// maker_orders[].order_id 匹配。
 	AssociateTrades []string     `json:"associate_trades"`
 	CreatedAt       NullableTime `json:"created_at"`
 }
@@ -565,17 +567,24 @@ func (r OrderPostResponse) IsUnknown() bool {
 	return r.NormalizedStatus() == OrderStatusUnknown
 }
 
-// NeedsSettlement 表示订单已撮合但 SDK 还没有取得交易哈希或明确失败结果。
+// NeedsSettlement 表示订单已撮合，但 SDK 还没有观察到链上结果（交易哈希、
+// CONFIRMED 或 FAILED）。撮合本身已经完成；需要链上结果时调用
+// AwaitOrderSettlements 或 WaitForOrderFillSettlement。
 func (r OrderPostResponse) NeedsSettlement() bool {
 	return r.NormalizedStatus() == OrderStatusMatched &&
 		len(r.TradeIDs) > 0 &&
 		len(r.TransactionsHashes) == 0 &&
-		r.SettlementState != OrderSettlementFailed
+		r.SettlementState != OrderSettlementFailed &&
+		r.SettlementState != OrderSettlementConfirmed
 }
 
-// NeedsFollowUp 表示 Instant 响应仍需通过 AwaitOrderResult(s) 继续对账。
+// NeedsFollowUp 表示 Instant 响应的接单结果还不明确，需要通过
+// AwaitOrderResult(s) 按 order hash 对账。
+//
+// NEX 引擎（2026-12-14）把撮合和链上结算分开：下单响应不再带交易哈希。
+// 所以"还没有上链"不再算作需要跟进；用 NeedsSettlement 单独判断。
 func (r OrderPostResponse) NeedsFollowUp() bool {
-	return r.IsUnknown() || r.NeedsSettlement()
+	return r.IsUnknown()
 }
 
 // DefinitelyNotSubmitted 表示 SDK 能确定该订单没有被 CLOB 接收。
@@ -633,13 +642,32 @@ func (s *ClobTradeStatus) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// NEX 引擎的状态流是 MATCHED → CONFIRMED 或 FAILED。只有 CONFIRMED 是最终
+// 状态：FAILED 之后可以再出现 CONFIRMED。MINED 和 RETRYING 只在旧引擎出现。
 const (
 	ClobTradeStatusMatched   ClobTradeStatus = "MATCHED"
-	ClobTradeStatusMined     ClobTradeStatus = "MINED"
+	ClobTradeStatusMined     ClobTradeStatus = "MINED" // 旧引擎
 	ClobTradeStatusConfirmed ClobTradeStatus = "CONFIRMED"
-	ClobTradeStatusRetrying  ClobTradeStatus = "RETRYING"
+	ClobTradeStatusRetrying  ClobTradeStatus = "RETRYING" // 旧引擎
 	ClobTradeStatusFailed    ClobTradeStatus = "FAILED"
 )
+
+// Rank 给成交状态排序，用来丢弃乱序到达的旧事件。数值大的状态不会被数值
+// 小的状态覆盖。未知状态按 MATCHED 处理。
+func (s ClobTradeStatus) Rank() int {
+	switch ClobTradeStatus(strings.TrimPrefix(strings.ToUpper(string(s)), "TRADE_STATUS_")) {
+	case ClobTradeStatusRetrying:
+		return 1
+	case ClobTradeStatusMined:
+		return 2
+	case ClobTradeStatusFailed:
+		return 3
+	case ClobTradeStatusConfirmed:
+		return 4
+	default:
+		return 0
+	}
+}
 
 // ClobMakerOrder 是一笔成交中参与撮合的 maker 订单。
 type ClobMakerOrder struct {
@@ -680,11 +708,25 @@ type ClobTrade struct {
 type OrderSettlementState string
 
 const (
-	OrderSettlementMatched   OrderSettlementState = "matched"
+	OrderSettlementMatched OrderSettlementState = "matched"
+	// OrderSettlementMined 只在旧引擎出现；NEX 没有 MINED 状态。
 	OrderSettlementMined     OrderSettlementState = "mined"
 	OrderSettlementConfirmed OrderSettlementState = "confirmed"
 	OrderSettlementFailed    OrderSettlementState = "failed"
 	OrderSettlementTimeout   OrderSettlementState = "timeout"
+)
+
+// SettlementWait 决定下单等待路径（AndWait、AwaitOrderResults、非 Instant 的
+// CreateAndPostOrders）在撮合之后还等不等链上结果。
+type SettlementWait int
+
+const (
+	// SettlementWaitMatched 是默认值：只等到撮合结果明确，不等链上交易。
+	// NEX 引擎下撮合不等待上链，这个级别不增加任何延迟。
+	SettlementWaitMatched SettlementWait = iota
+	// SettlementWaitConfirmed 等到每笔成交有链上结果（CONFIRMED、交易哈希，
+	// 或者持续 FAILED），最长 30 秒。这是 v1.47.0 及更早版本的行为。
+	SettlementWaitConfirmed
 )
 
 // OrderFillSettlement 汇总一笔订单关联的全部成交及当前结算阶段。
@@ -899,6 +941,30 @@ type LastTradePrice struct {
 type BalanceAllowance struct {
 	Allowance string `json:"allowance"`
 	Balance   string `json:"balance"`
+	// Allowances 按 spender 合约地址列出授权额度。Protocol V2（Exchange V3）
+	// 的授权看 ExchangeV3 地址对应的那一项。
+	Allowances map[string]string `json:"allowances,omitempty"`
+}
+
+// AssetType 是 CLOB /balance-allowance 的 asset_type 参数。
+type AssetType string
+
+const (
+	// AssetTypeCollateral 查 pUSD。
+	AssetTypeCollateral AssetType = "COLLATERAL"
+	// AssetTypeConditional 查 CTF（V1 协议）市场的份额，要带 token id。
+	AssetTypeConditional AssetType = "CONDITIONAL"
+	// AssetTypeConditionalV2 查 Protocol V2（Exchange V3）市场的份额，要带
+	// position id。
+	AssetTypeConditionalV2 AssetType = "CONDITIONAL-V2"
+)
+
+// ConditionalAssetType 按 token id 选择 CONDITIONAL 或 CONDITIONAL-V2。
+func ConditionalAssetType(tokenID string) AssetType {
+	if IsExchangeV3TokenID(tokenID) {
+		return AssetTypeConditionalV2
+	}
+	return AssetTypeConditional
 }
 
 // APIKey 表示 API 密钥信息

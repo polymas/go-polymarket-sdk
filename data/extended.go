@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/polymas/go-polymarket-sdk/internal/pricehistory"
 	http "github.com/polymas/go-polymarket-sdk/internal/transport"
 	"github.com/polymas/go-polymarket-sdk/types"
 )
@@ -276,6 +277,25 @@ func (c *polymarketDataClient) GetLiveVolumeContext(ctx context.Context, eventID
 		return nil, err
 	}
 	return []types.LiveVolume{*volume}, nil
+}
+
+// GetPricesHistory 返回 token 的历史价格（GET /v2/prices-history），自动翻页。
+func (c *polymarketDataClient) GetPricesHistory(tokenID string, query types.PricesHistoryQuery) ([]types.PricePoint, error) {
+	return c.GetPricesHistoryContext(context.Background(), tokenID, query)
+}
+func (c *polymarketDataClient) GetPricesHistoryContext(ctx context.Context, tokenID string, query types.PricesHistoryQuery) ([]types.PricePoint, error) {
+	points, err := pricehistory.Fetch(ctx, c.baseURL, pricehistory.Query{
+		TokenID: tokenID, Interval: query.Interval, Start: query.Start, End: query.End,
+		AsOf: query.AsOf, BucketSeconds: query.BucketSeconds,
+	})
+	if err != nil {
+		return nil, err
+	}
+	result := make([]types.PricePoint, len(points))
+	for i, point := range points {
+		result[i] = types.PricePoint(point)
+	}
+	return result, nil
 }
 
 // GetClosedPositions 返回用户已平仓的仓位（/v2/positions?status=CLOSED），自动翻页直到取满 Limit 行。

@@ -163,7 +163,7 @@ func readyV2State(usdce int64) *v2State {
 		ctfAppr:     make(map[common.Address]bool),
 	}
 	for _, spender := range pusdSpendersV2() {
-		state.pusdAllow[spender] = big.NewInt(1)
+		state.pusdAllow[spender] = maxUint256
 	}
 	for _, operator := range ctfOperatorsV2() {
 		state.ctfAppr[operator] = true

@@ -112,3 +112,39 @@ func TestEnsureBatchAddsMissingV3AutoClaimerApproval(t *testing.T) {
 		t.Fatalf("missing after approval = %v", m)
 	}
 }
+
+// 官方从 2026-12-29 起只接受最大额度的 pUSD 授权：额度有限的钱包也要补授权。
+func TestPUSDAllowanceMustBeUnlimited(t *testing.T) {
+	finite := new(big.Int).Mul(big.NewInt(1_000_000), big.NewInt(1_000_000)) // 100 万 pUSD
+	slightlyUsed := new(big.Int).Sub(maxUint256, finite)                     // 最大额度被扣减过
+	cases := []struct {
+		name  string
+		value *big.Int
+		want  bool
+	}{
+		{"nil", nil, false},
+		{"zero", big.NewInt(0), false},
+		{"finite", finite, false},
+		{"max", maxUint256, true},
+		{"max minus spent", slightlyUsed, true},
+	}
+	for _, c := range cases {
+		if got := pusdAllowanceUnlimited(c.value); got != c.want {
+			t.Fatalf("%s: pusdAllowanceUnlimited = %v, want %v", c.name, got, c.want)
+		}
+	}
+
+	state := &v2State{pusdAllow: map[common.Address]*big.Int{}, ctfAppr: map[common.Address]bool{}, v3PosAppr: map[common.Address]bool{}}
+	for _, sp := range pusdSpendersV2() {
+		state.pusdAllow[sp] = finite
+	}
+	found := 0
+	for _, line := range state.missing() {
+		if strings.Contains(line, "不是最大额度") {
+			found++
+		}
+	}
+	if found != len(pusdSpendersV2()) {
+		t.Fatalf("missing() reported %d finite allowances, want %d: %v", found, len(pusdSpendersV2()), state.missing())
+	}
+}

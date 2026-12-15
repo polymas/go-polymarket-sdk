@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -135,7 +136,15 @@ func TestGetOrderUsesSingleOrderEndpoint(t *testing.T) {
 	}
 }
 
+func shortenFailedGrace(t *testing.T, grace time.Duration) {
+	t.Helper()
+	prev := orderFailedGrace
+	orderFailedGrace = grace
+	t.Cleanup(func() { orderFailedGrace = prev })
+}
+
 func TestWaitForOrderFillSettlementHandlesMinedAndFailedTrades(t *testing.T) {
+	shortenFailedGrace(t, 20*time.Millisecond)
 	var tradeACalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.URL.Query().Get("id")
@@ -375,14 +384,14 @@ func TestAwaitOrderResultsReconcilesUnknownThenSettlement(t *testing.T) {
 	client := newAuthenticatedOrderClientForTest(t, server.URL)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	responses, err := client.AwaitOrderResults(ctx, []types.OrderPostResponse{{
+	responses, err := client.AwaitOrderSettlements(ctx, []types.OrderPostResponse{{
 		Status:          OrderUnknownStatus,
 		ExpectedOrderID: types.Keccak256(testOrderID),
 		MakingAmount:    "5000000",
 		TakingAmount:    "50000",
 	}})
 	if err != nil {
-		t.Fatalf("AwaitOrderResults: %v", err)
+		t.Fatalf("AwaitOrderSettlements: %v", err)
 	}
 	if len(responses) != 1 {
 		t.Fatalf("responses = %+v", responses)
@@ -417,7 +426,7 @@ func TestAwaitOrderResultsUsesOneBatchDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	responses, err := client.AwaitOrderResults(ctx, []types.OrderPostResponse{
+	responses, err := client.AwaitOrderSettlements(ctx, []types.OrderPostResponse{
 		{Status: "matched", TradeIDs: []string{"trade-a"}},
 		{Status: "matched", TradeIDs: []string{"trade-b"}},
 	})
@@ -470,7 +479,7 @@ func TestOrderPostResponseStateHelpers(t *testing.T) {
 		{name: "live", response: types.OrderPostResponse{Status: "live"}, accepted: true},
 		{name: "success flag", response: types.OrderPostResponse{Success: true}, accepted: true},
 		{name: "error dominates success flag", response: types.OrderPostResponse{Success: true, Status: OrderServerRejectedStatus, ErrorMsg: "insufficient balance"}, notSubmitted: true},
-		{name: "matched pending", response: types.OrderPostResponse{Status: "matched", TradeIDs: []string{"trade"}}, accepted: true, followUp: true},
+		{name: "matched pending", response: types.OrderPostResponse{Status: "matched", TradeIDs: []string{"trade"}}, accepted: true},
 		{name: "unknown", response: types.OrderPostResponse{Status: OrderUnknownStatus}, followUp: true},
 		{name: "market closed", response: types.OrderPostResponse{Status: OrderMarketClosedStatus}, notSubmitted: true},
 		{name: "server rejected", response: types.OrderPostResponse{Status: OrderServerRejectedStatus}, notSubmitted: true},
@@ -487,5 +496,202 @@ func TestOrderPostResponseStateHelpers(t *testing.T) {
 				t.Fatalf("DefinitelyNotSubmitted() = %v, want %v", got, test.notSubmitted)
 			}
 		})
+	}
+}
+
+// resolveOrderTransactions 是测试用的便捷包装：用独立的超时等待链上结果。
+func (c *orderClientImpl) resolveOrderTransactions(responses []types.OrderPostResponse, timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_ = c.resolveOrderTransactionsContext(ctx, responses)
+}
+
+// 默认级别下 AwaitOrderResults 只做接单对账，不查询成交，也不等链上结果。
+func TestAwaitOrderResultsDefaultStopsAtMatched(t *testing.T) {
+	var tradeCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == internal.Trades {
+			tradeCalls.Add(1)
+		}
+		http.Error(w, "unexpected", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	client := newAuthenticatedOrderClientForTest(t, server.URL)
+	responses, err := client.AwaitOrderResults(context.Background(), []types.OrderPostResponse{
+		{Success: true, Status: "matched", OrderID: types.Keccak256(testOrderID), TradeIDs: []string{"trade-a"}},
+	})
+	if err != nil {
+		t.Fatalf("AwaitOrderResults: %v", err)
+	}
+	response := responses[0]
+	if response.SettlementState != types.OrderSettlementMatched || len(response.TransactionsHashes) != 0 {
+		t.Fatalf("response = %+v, want matched without hashes", response)
+	}
+	if response.NeedsFollowUp() || !response.NeedsSettlement() {
+		t.Fatalf("NeedsFollowUp=%v NeedsSettlement=%v, want false/true", response.NeedsFollowUp(), response.NeedsSettlement())
+	}
+	if tradeCalls.Load() != 0 {
+		t.Fatalf("default await made %d trade queries", tradeCalls.Load())
+	}
+}
+
+// NEX：FAILED 不是最终状态，之后的 CONFIRMED 要覆盖它。
+func TestWaitForOrderFillSettlementAcceptsConfirmedAfterFailed(t *testing.T) {
+	shortenFailedGrace(t, time.Second)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		status, hash := "FAILED", ""
+		if calls.Add(1) >= 3 {
+			status, hash = "CONFIRMED", testTxHash
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"next_cursor": internal.EndCursor,
+			"data": []map[string]interface{}{{
+				"id": "trade-a", "taker_order_id": testOrderID, "market": testCondition,
+				"asset_id": testTokenID, "status": status, "transaction_hash": hash,
+			}},
+		})
+	}))
+	defer server.Close()
+
+	client := newAuthenticatedOrderClientForTest(t, server.URL)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	report, err := client.WaitForOrderFillSettlement(ctx, types.OrderPostResponse{
+		Status: "matched", TradeIDs: []string{"trade-a"},
+	})
+	if err != nil {
+		t.Fatalf("WaitForOrderFillSettlement: %v", err)
+	}
+	if report.State != types.OrderSettlementConfirmed || len(report.TransactionsHashes) != 1 {
+		t.Fatalf("report = %+v, want confirmed with one hash", report)
+	}
+}
+
+// NEX：MATCHED 的交易哈希是空的，不能当作结算完成。
+func TestTradeExecutionResolvedFollowsNEXStates(t *testing.T) {
+	tests := []struct {
+		trade types.ClobTrade
+		want  bool
+	}{
+		{types.ClobTrade{Status: "MATCHED"}, false},
+		{types.ClobTrade{Status: "FAILED"}, false},
+		{types.ClobTrade{Status: "CONFIRMED"}, true},
+		{types.ClobTrade{Status: "CONFIRMED", TransactionHash: types.Keccak256(testTxHash)}, true},
+		{types.ClobTrade{Status: "MINED", TransactionHash: types.Keccak256(testTxHash)}, true},
+	}
+	for _, test := range tests {
+		if got := tradeExecutionResolved(test.trade); got != test.want {
+			t.Fatalf("tradeExecutionResolved(%s) = %v, want %v", test.trade.Status, got, test.want)
+		}
+	}
+}
+
+// associate_trades 为空时，按订单查询成交并用 taker/maker 订单号匹配。
+func TestAwaitOrderSettlementsFindsTradesWithoutAssociateTrades(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == internal.GetOrder+testOrderID:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id": testOrderID, "status": "ORDER_STATUS_MATCHED",
+				"market": testCondition, "asset_id": testTokenID, "size_matched": "5",
+			})
+		case r.URL.Path == internal.Trades:
+			if r.URL.Query().Get("id") == "" && r.URL.Query().Get("market") == "" {
+				http.Error(w, "market required", http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"next_cursor": internal.EndCursor,
+				"data": []map[string]interface{}{
+					{"id": "trade-other", "taker_order_id": "0x" + strings.Repeat("9", 64),
+						"market": testCondition, "asset_id": testTokenID, "status": "CONFIRMED", "transaction_hash": testTxHash},
+					{"id": "trade-mine", "taker_order_id": "0x" + strings.Repeat("8", 64),
+						"market": testCondition, "asset_id": testTokenID, "status": "CONFIRMED", "transaction_hash": testTxHash,
+						"maker_orders": []map[string]interface{}{{"order_id": testOrderID}}},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client := newAuthenticatedOrderClientForTest(t, server.URL)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	responses, err := client.AwaitOrderSettlements(ctx, []types.OrderPostResponse{{
+		Status: OrderUnknownStatus, ExpectedOrderID: types.Keccak256(testOrderID),
+	}})
+	if err != nil {
+		t.Fatalf("AwaitOrderSettlements: %v", err)
+	}
+	response := responses[0]
+	if len(response.TradeIDs) != 1 || response.TradeIDs[0] != "trade-mine" {
+		t.Fatalf("trade IDs = %v, want [trade-mine]", response.TradeIDs)
+	}
+	if response.SettlementState != types.OrderSettlementConfirmed {
+		t.Fatalf("state = %q, want confirmed", response.SettlementState)
+	}
+}
+
+// 官方自 2026-12-14 起拒绝只带 asset_id 的未结订单查询；SDK 在本地拦住。
+func TestGetOrdersRejectsTokenFilterWithoutMarket(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"next_cursor": internal.EndCursor, "data": []interface{}{}})
+	}))
+	defer server.Close()
+
+	client := newAuthenticatedOrderClientForTest(t, server.URL)
+	token := testTokenID
+	if _, err := client.GetOrders(nil, nil, &token); !errors.Is(err, ErrOrdersTokenFilterNeedsMarket) {
+		t.Fatalf("error = %v, want ErrOrdersTokenFilterNeedsMarket", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("request was sent %d times; it must be rejected locally", calls.Load())
+	}
+	condition := types.Keccak256(testCondition)
+	if _, err := client.GetOrders(nil, &condition, &token); err != nil {
+		t.Fatalf("GetOrders with market + token: %v", err)
+	}
+}
+
+func TestAssetBalanceAllowanceSendsAssetTypeAndToken(t *testing.T) {
+	var got map[string]string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = map[string]string{"path": r.URL.Path}
+		for key := range r.URL.Query() {
+			got[key] = r.URL.Query().Get(key)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"balance": "5000000", "allowance": "0",
+			"allowances": map[string]string{internal.PolygonExchangeV3: "1"},
+		})
+	}))
+	defer server.Close()
+
+	account := &accountClientImpl{baseClient: newAuthenticatedOrderClientForTest(t, server.URL).baseClient}
+	v3Token := "730975828775103896638734345820327187014120958665577111634895810390803873792"
+	if types.ConditionalAssetType(v3Token) != types.AssetTypeConditionalV2 || types.ConditionalAssetType(testTokenID) != types.AssetTypeConditional {
+		t.Fatal("ConditionalAssetType picked the wrong asset type")
+	}
+	result, err := account.GetAssetBalanceAllowance(context.Background(), types.ConditionalAssetType(v3Token), v3Token)
+	if err != nil {
+		t.Fatalf("GetAssetBalanceAllowance: %v", err)
+	}
+	if got["asset_type"] != "CONDITIONAL-V2" || got["token_id"] != v3Token || got["path"] != internal.GetBalanceAllowance {
+		t.Fatalf("request = %+v", got)
+	}
+	if result.Balance != "5000000" || result.Allowances[internal.PolygonExchangeV3] != "1" {
+		t.Fatalf("result = %+v", result)
+	}
+	if _, err := account.GetAssetBalanceAllowance(context.Background(), types.AssetTypeConditional, ""); err == nil {
+		t.Fatal("conditional asset type without a token id must fail locally")
+	}
+	if _, err := account.RefreshAssetBalanceAllowance(context.Background(), types.AssetTypeCollateral, ""); err != nil || got["path"] != internal.UpdateBalanceAllowance {
+		t.Fatalf("refresh: err=%v request=%+v", err, got)
 	}
 }

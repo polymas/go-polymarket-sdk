@@ -564,3 +564,21 @@ type UserRank struct {
 	Rank    int        `json:"rank"`
 	Value   float64    `json:"value"`
 }
+
+// PricePoint 是 Data API GET /v2/prices-history 的一个价格点。
+// ResolutionSeconds 是这个点实际使用的粒度；最新的一个点是当前价格，粒度为 0。
+type PricePoint struct {
+	Timestamp         int64   `json:"timestamp"` // Unix 秒
+	Price             float64 `json:"price"`
+	ResolutionSeconds int     `json:"resolution_seconds"`
+}
+
+// PricesHistoryQuery 是 GetPricesHistory 的时间窗口和粒度。窗口有三种形式，
+// 至少给一种：Interval；Start（End 可选）；AsOf。
+type PricesHistoryQuery struct {
+	Interval      string // max, all, 1m, 1w, 1d, 6h, 1h
+	Start         int64  // Unix 秒
+	End           int64  // Unix 秒
+	AsOf          int64  // Unix 秒
+	BucketSeconds int    // 粒度（秒），0 表示用服务端默认值
+}
