@@ -3,6 +3,7 @@ package clob
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -201,11 +202,24 @@ type ClientOption func(*baseClient)
 // WithV2 显式选择当前 V2 订单协议。
 //
 // V2 已是 NewClient 的默认值；保留该 option 仅用于源码兼容以及让调用方可以
-// 显式表达意图。host 始终使用 ClobAPIDomain。
+// 显式表达意图。
 //
 // Deprecated: V2 is the default; omit this option.
 func WithV2() ClientOption {
 	return func(*baseClient) {}
+}
+
+// WithHost 把这个客户端的 CLOB REST 请求发到 host（例如经 AWS PrivateLink
+// 接入的 NEX 网关 https://nex-gateway.prod.defi.euw2.polymarket.sh），而不是
+// 默认的 https://clob.polymarket.com。host 必须是 http(s) 绝对地址，末尾的 /
+// 会去掉；空字符串表示保持默认。签名、API key 和请求路径都不变。
+func WithHost(host string) ClientOption {
+	return func(c *baseClient) {
+		host = strings.TrimRight(strings.TrimSpace(host), "/")
+		if host != "" {
+			c.baseURL = host
+		}
+	}
 }
 
 // WithSettlementWait 设置下单等待路径在撮合之后是否继续等链上结果。
